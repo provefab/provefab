@@ -768,6 +768,7 @@ pub async fn pipeline<O: Oracle>(
         paths,
         config: f.config.clone(),
         cooldowns: Mutex::new(Cooldowns::default()),
+        effect_retries: Mutex::default(),
         prices: std::sync::RwLock::new(
             crate::prices::PriceTable::from_models_dev(
                 include_str!("../tests/fixtures/prices/models_dev.json"),

@@ -4,7 +4,7 @@
 
 pub mod adapters;
 pub(crate) mod native;
-mod paths;
+pub(crate) mod paths;
 mod protected;
 mod shell;
 

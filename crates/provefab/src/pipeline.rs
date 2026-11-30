@@ -4,8 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_workers::{ExitReason, StageRequest, StageResult, ToolProfile, WorkerEvent};
 use serde_json::{Value, json};
@@ -65,6 +65,8 @@ pub struct Pipeline<R, O, H> {
     pub paths: Paths,
     pub config: Config,
     pub cooldowns: Mutex<Cooldowns>,
+    /// Per task: failed replays of its tracker effects, and when the next one may run.
+    pub effect_retries: Mutex<HashMap<i64, (u32, Instant)>>,
     /// Model prices for ordering each tier (D71, D73); refreshed daily.
     pub prices: std::sync::RwLock<crate::prices::PriceTable>,
     /// When the loop last tried to refresh prices, so a failure (offline)
@@ -371,7 +373,7 @@ fn risk_section(
             .paths
             .iter()
             .take(SHOWN)
-            .map(|p| format!("`{p}`"))
+            .map(|p| crate::forge::shown_path(p))
             .collect();
         if d.paths.len() > SHOWN {
             paths.push(format!("and {} more", d.paths.len() - SHOWN));
@@ -610,6 +612,11 @@ async fn github<H: Hub>(
             .await?;
     }
     Ok(())
+}
+
+/// The wait after the `n`th failed replay (from 0): 10 s, doubling up to one hour.
+fn effect_wait(n: u32) -> Duration {
+    Duration::from_secs((10u64 << n.min(9)).min(3600))
 }
 
 fn repro(plan: &PlanOutput) -> Option<String> {
@@ -909,13 +916,21 @@ where
         Ok(())
     }
 
+    fn effect_waits(&self, task_id: i64) -> bool {
+        self.effect_retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&task_id)
+            .is_some_and(|(_, next)| Instant::now() < *next)
+    }
+
     /// Retries stored `pending_github` effects, oldest first (spec §3.2): a
-    /// task still driven by a runner (`skip`) is left for the next poll, so
+    /// task something else is stepping (`claim` answers `None`) is left for the next poll, so
     /// its own effects are not reordered around this retry; once a task's
     /// retry fails, its later effects wait too, so posting order stays
     /// correct. Deletes each row that succeeds. Store errors are logged, not
     /// propagated: one bad read must not end `provefab run` (review I4).
-    pub async fn retry_pending(&self, skip: &HashSet<i64>) {
+    pub async fn retry_pending<G>(&self, claim: impl Fn(i64) -> Option<G>) {
         let pending = match self.store.pending_github().await {
             Ok(p) => p,
             Err(e) => {
@@ -925,9 +940,12 @@ where
         };
         let mut failed: HashSet<i64> = HashSet::new();
         for (row_id, task_id, effect) in pending {
-            if skip.contains(&task_id) || failed.contains(&task_id) {
+            if failed.contains(&task_id) || self.effect_waits(task_id) {
                 continue;
             }
+            let Some(_claim) = claim(task_id) else {
+                continue;
+            };
             // Kept, not replayed: restoring the repository's tracker sends it
             // to the right issue (final review I1).
             let why = match self.store.task(task_id).await {
@@ -948,6 +966,10 @@ where
             }
             match apply_effect(&self.hub, &effect).await {
                 Ok(()) => {
+                    self.effect_retries
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&task_id);
                     if let Err(e) = self.store.delete_output(row_id).await {
                         eprintln!("provefab: could not clear a retried tracker effect: {e}");
                     }
@@ -958,6 +980,15 @@ where
                         crate::rules::redact_credentials(&e.to_string())
                     );
                     failed.insert(task_id);
+                    let mut retries = self
+                        .effect_retries
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let n = retries.get(&task_id).map_or(0, |(n, _)| *n);
+                    retries.insert(
+                        task_id,
+                        (n.saturating_add(1), Instant::now() + effect_wait(n)),
+                    );
                 }
             }
         }
@@ -1159,6 +1190,10 @@ Please reply with what should happen, what happens instead, and how to reproduce
     // ---- Classified: worktree and branch ----
 
     /// The checkout this repo's worktrees come from (D48).
+    fn checkouts(&self) -> Vec<PathBuf> {
+        self.config.repos.iter().map(|r| self.checkout(r)).collect()
+    }
+
     pub(crate) fn checkout(&self, repo: &RepoConfig) -> PathBuf {
         repo.path_in(&self.paths.home)
     }
@@ -1467,10 +1502,7 @@ Please reply with what should happen, what happens instead, and how to reproduce
                     .comments
                     .iter()
                     .filter(|c| !is_bot_comment(&c.body))
-                    .filter(|c| {
-                        c.author == task.author
-                            || matches!(c.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR")
-                    })
+                    .filter(|c| c.may_steer(task.github_author()))
                     // Command lines are dispositions, not change requests.
                     .map(|c| (c, crate::record::strip_commands(&c.body)))
                     .filter(|(_, body)| !body.is_empty())
@@ -2234,7 +2266,7 @@ Please reply with what should happen, what happens instead, and how to reproduce
         session: PathBuf,
     ) -> Result<StageRequest, PipelineError> {
         Ok(StageRequest {
-            sandbox: crate::sandbox::derive(repo, &self.paths, wt, &session)?,
+            sandbox: crate::sandbox::derive(repo, &self.checkouts(), &self.paths, wt, &session)?,
             cwd: wt.to_path_buf(),
             prompt,
             model: String::new(),
@@ -2274,16 +2306,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
             .await?
             .filter(|v| v["pass"].as_u64() == Some(u64::from(task.reopen_count) + 1))
             .and_then(|v| serde_json::from_value(v).ok()))
-    }
-
-    /// Mirrors a stage answer into the worktree's git-ignored `.provefab/` (spec §3.2).
-    fn mirror(wt: &Path, name: &str, value: &Value) {
-        let dir = wt.join(".provefab");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(
-            dir.join(format!("{name}.json")),
-            serde_json::to_string_pretty(value).unwrap_or_default(),
-        );
     }
 
     /// A plan or review stage failed to produce its answer (spec §3.4 item 3):
@@ -2340,11 +2362,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
         // worker run is spent re-planning.
         if let Some(p) = self.plan_of_this_pass(task).await? {
             let kind = task.kind.unwrap_or(TaskKind::Feature);
-            Self::mirror(
-                &wt,
-                "plan",
-                &serde_json::to_value(&p).unwrap_or(Value::Null),
-            );
             return self.plan_ready(task, repo, &wt, kind, &p).await;
         }
         let (model, slot) = match self.claim(task, Stage::Plan).await? {
@@ -2426,7 +2443,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
                 }],
             )
             .await?;
-        Self::mirror(&wt, "plan", &value);
         self.plan_ready(task, repo, &wt, kind, &plan).await
     }
 
@@ -2517,7 +2533,8 @@ Please reply with what should happen, what happens instead, and how to reproduce
                     "task repository not configured",
                 )
             })?;
-        let mut policy = crate::sandbox::derive(repo, &self.paths, wt, &scratch)?;
+        let mut policy =
+            crate::sandbox::derive(repo, &self.checkouts(), &self.paths, wt, &scratch)?;
         policy.allow_local_network = repo.sandbox.allow_local_network;
         let report = run_gates(
             wt,
@@ -2843,10 +2860,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
         };
         let plan = self.plan_output(task.id).await?;
         let commands = Self::gate_commands(repo, plan.as_ref());
-        let report = self.gates_rerun(task, &wt, &commands, "gates").await?;
-        if let Some(state) = self.gate_failed(task, repo, &report).await? {
-            return Ok(state);
-        }
         let message = format!(
             "{}\n\nProvefab task {}, issue {}.",
             task.title,
@@ -2854,10 +2867,34 @@ Please reply with what should happen, what happens instead, and how to reproduce
             task.reference()
         );
         let base = self.pass_base(task, repo).await?;
-        let changed = match self.git.commit_all(&wt, &message).await {
-            Ok(_) => self.git.changed_files(&wt, &base).await,
-            Err(e) => {
-                return self.failed(task, repo, "commit failed", &e).await;
+        // A gate may fix files (a formatter), so they run once more on the result:
+        // what is committed is what every gate passed on, unchanged.
+        let mut rerun = false;
+        let changed = loop {
+            let tree = match self.git.tree(&wt).await {
+                Ok(tree) => tree,
+                Err(e) => return self.failed(task, repo, "commit failed", &e).await,
+            };
+            let report = self.gates_rerun(task, &wt, &commands, "gates").await?;
+            if let Some(state) = self.gate_failed(task, repo, &report).await? {
+                return Ok(state);
+            }
+            match self.git.commit_all(&wt, &message, &tree).await {
+                Ok(_) => break self.git.changed_files(&wt, &base).await,
+                Err(ForgeError::Moved(_)) if !rerun => rerun = true,
+                Err(e @ (ForgeError::Moved(_) | ForgeError::Protected(_))) => {
+                    let public = match e {
+                        ForgeError::Moved(_) => "the gates keep changing the files they check",
+                        _ => "the change touches protected files",
+                    };
+                    let reason = e.to_string();
+                    return self
+                        .failed_attempt(task, repo, "commit", (public, &reason), &reason, None)
+                        .await;
+                }
+                Err(e) => {
+                    return self.failed(task, repo, "commit failed", &e).await;
+                }
             }
         };
         // "Changed nothing" is about the branch, not this commit: after a crash
@@ -2988,6 +3025,20 @@ Please reply with what should happen, what happens instead, and how to reproduce
             // attempt; a wrong "improved" only costs a retry the attempt ladder bounds.
             if let Some(state) = self.gate_failed(task, repo, &report).await? {
                 return Ok(Some(state));
+            }
+            // They passed on the worktree: it must still be what was committed.
+            match self.git.clean(wt).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let why = "the risk checks did not run on the committed files";
+                    return self
+                        .failed_attempt(task, repo, "risk checks", (why, why), "", None)
+                        .await
+                        .map(Some);
+                }
+                Err(e) => {
+                    return self.failed(task, repo, "risk checks", &e).await.map(Some);
+                }
             }
         }
         Ok(None)
@@ -3249,7 +3300,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
                 &review.findings,
             )
             .await?;
-        Self::mirror(&wt, "review", &value);
         if review.verdict == ReviewVerdict::Changes {
             if task.review_rounds + 1 > self.config.limits.review_rounds {
                 let why = format!(

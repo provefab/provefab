@@ -67,6 +67,23 @@ fn gate_stages(stages: &[provefab::store::StageRunRecord]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_risk_check_that_changes_files_fails_the_round() {
+    let mut f = fixture(&["test -f feature.txt"]);
+    with_codex_frontier(&mut f);
+    f.config.repos[0].risk = migration_checks(r#"["echo x >> migrations/0005.sql"]"#);
+    let p = pipeline(
+        &f,
+        Box::new(risky),
+        FakeOracle::default(),
+        FakeHub::new("x"),
+    )
+    .await;
+    let id = queue(&p).await;
+    assert_ne!(p.drive(id).await.unwrap(), PrOpen);
+    assert!(p.hub.prs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_migration_is_classified_checked_reviewed_on_frontier_and_labelled() {
     let mut f = fixture(&["test -f feature.txt"]);
     with_codex_frontier(&mut f);

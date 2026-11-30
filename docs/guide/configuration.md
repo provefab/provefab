@@ -108,7 +108,7 @@ Provefab still works without a Jev key: every stage runs on the `standard` tier.
 | `base` | `main` | Branch work starts from, and pull requests target. |
 | `poll_interval` | `3m` | How often the repository is polled. |
 | `trust_pi_project` | `false` | Pi only: load the repository's Pi config (avoid for a repository you do not control). |
-| `gates` | required, at least one | Commands run in the worktree after every implementation. All must pass. They decide, not the agents. |
+| `gates` | required, at least one | Commands run in the worktree after every implementation. All must pass. They decide, not the agents. If they change a file (a formatter), they run once more on the result; if they change files again, the round fails. |
 | `post_merge_checks` | `[]` | Optional commands run against the exact merged base commit after a Provefab-created PR merges. On failure, Provefab validates a revert against the current base and opens a human-reviewed revert PR only if the reverted tree passes. It never merges the revert automatically. Enabling it later does not check old merges. Command strings may appear in GitHub comments: never put secrets on the command line, use the environment. |
 
 Provefab Pro reads an optional `[repos.merge]` table for guarded auto-merge: `auto` (off by default), `max_lines` (400), `require_test_change` (on: only a change that adds or changes tests merges by itself), `exclude` (paths kept for a human, `.github/**` by default) `allow_public` (off: a public repository is never merged automatically, since anyone can write its issues) and `allow_risk` (risk categories that may still auto-merge; `unknown` never can). This binary ignores it, says so in `provefab doctor` and in each PR comment, and never merges. The old keys `auto_merge` and `auto_merge_max_lines` are refused with a message naming `[repos.merge]`.
@@ -175,7 +175,7 @@ Provefab never commits `.provefab/` in a task's pull request, so the `rules` cat
 | `disable` | `[]` | Built-in categories to turn off, by name. |
 | `[repos.risk.categories.<name>]` | none | Adds a category, or extends a built-in of the same name. |
 | `paths` | required for a new category | Patterns of the category. For a built-in, they are added to its patterns. |
-| `checks` | `[]` | Commands run in the worktree, after your `gates`, when the category is detected. For a built-in, they replace its checks. A command already in `gates` runs once. Same timeout and rerun rules as gates; a failing check is an ordinary gate failure: the round goes back to implementation and counts toward the same attempt limit as other gates. |
+| `checks` | `[]` | Commands run in the worktree, after your `gates`, when the category is detected. For a built-in, they replace its checks. A command already in `gates` runs once. Same timeout and rerun rules as gates; a failing check is an ordinary gate failure: the round goes back to implementation and counts toward the same attempt limit as other gates. A check that changes files fails the round: it must pass on what was committed. |
 | `reviewer_tier` | `frontier` | `frontier` or `standard`: the tier of the review when the category is detected. `frontier` applies only when a frontier model from another provider than the implementer's is configured; otherwise the usual reviewer from another provider stays (see [Usage](usage.md#risk-aware-changes)). |
 
 ```toml

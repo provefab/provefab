@@ -91,6 +91,15 @@ pub struct TaskRow {
 }
 
 impl TaskRow {
+    /// The author's GitHub login, empty when the issue lives on another tracker.
+    pub fn github_author(&self) -> &str {
+        if self.issue_key.is_none() {
+            &self.author
+        } else {
+            ""
+        }
+    }
+
     /// `#123`, `ENG-123` (issue trackers spec §4), or `PR #12` for a review.
     pub fn reference(&self) -> String {
         match self.mode {

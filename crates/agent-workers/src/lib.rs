@@ -21,7 +21,7 @@ pub use codex::CodexWorker;
 pub use jsonl::JsonlReader;
 pub use pi::{PiWorker, SUBMIT_TOOL};
 pub use process::{
-    NO_PUSH_CONFIG, NO_TOOLS_ENV, SCRUBBED_ENV, UNTRUSTED_REVIEW_ENV, apply_worker_env,
+    NO_PUSH_CONFIG, NO_TOOLS_ENV, SCRUBBED_ENV, TreeGuard, UNTRUSTED_REVIEW_ENV, apply_worker_env,
     prepare_git_hooks,
 };
 pub use types::{

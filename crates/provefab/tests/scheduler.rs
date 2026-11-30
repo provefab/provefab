@@ -500,6 +500,58 @@ async fn post_merge_checks_advance_on_every_tick() {
     assert_eq!(c[0].state, provefab::post_merge::CheckState::Passed);
 }
 
+/// A post-merge command can last 20 minutes: the stop signal must not wait
+/// for it (systemd kills the unit after 30 seconds).
+#[tokio::test]
+async fn stopping_does_not_wait_for_a_post_merge_check() {
+    let mut f = fixture(&["test -f feature.txt"]);
+    f.config.repos[0].post_merge_checks = vec!["sleep 60".into()];
+    let p = std::sync::Arc::new(
+        pipeline(
+            &f,
+            Box::new(happy),
+            FakeOracle::default(),
+            FakeHub::new("x"),
+        )
+        .await,
+    );
+    within(
+        10,
+        provefab::scheduler::run(p.clone(), ONCE, std::future::pending::<()>()),
+    )
+    .await
+    .unwrap();
+    let repo = f.config.repos[0].path_in(&f.home);
+    std::fs::write(repo.join("MERGED.md"), "merged\n").unwrap();
+    git(&repo, &["add", "MERGED.md"]);
+    git(&repo, &["commit", "-qm", "squash merge"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+    *p.hub.pr_status.lock().unwrap() = provefab::forge::PrStatus {
+        state: provefab::forge::PrState::Merged,
+        comments: vec![],
+        head_sha: None,
+        merge_sha: Some(sha),
+        base_ref: Some("main".into()),
+        commit_count: Some(1),
+    };
+    // One transition per run: one of these reaches the `sleep 60`.
+    for _ in 0..4 {
+        let stop = tokio::time::sleep(std::time::Duration::from_secs(1));
+        within(10, provefab::scheduler::run(p.clone(), ONCE, stop))
+            .await
+            .unwrap();
+    }
+    let t = p
+        .store
+        .task_by_url("https://github.com/o/r/issues/7")
+        .await
+        .unwrap()
+        .unwrap();
+    let c = p.store.post_merge_checks(t.id).await.unwrap();
+    assert!(!c[0].state.is_terminal(), "{:?}", c[0].state);
+}
+
 /// A task that left `PrOpen` after its merge (a reopen that needs a person)
 /// still has its check driven to the end (final review F2).
 #[tokio::test]

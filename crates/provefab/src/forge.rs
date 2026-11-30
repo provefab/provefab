@@ -3,6 +3,7 @@
 //! comments, labels and pull requests (spec §3.1, §3.2).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -60,6 +61,10 @@ pub enum ForgeError {
         actual: String,
         wanted: String,
     },
+    #[error("the change touches protected files: {}", .0.join(", "))]
+    Protected(Vec<String>),
+    #[error("the gates changed files after they were checked: {}", .0.join(", "))]
+    Moved(Vec<String>),
     /// A Jira or Linear call that failed (issue trackers spec §8). `message`
     /// never holds a credential: the adapters redact before building it.
     #[error("{service}: {}: {message}", status_text(.status))]
@@ -87,7 +92,9 @@ impl ForgeError {
     /// issue or repository that does not exist or is not accessible.
     pub fn is_permanent(&self) -> bool {
         match self {
-            ForgeError::WrongWorktree { .. } => true,
+            ForgeError::WrongWorktree { .. } | ForgeError::Protected(_) | ForgeError::Moved(_) => {
+                true
+            }
             ForgeError::Failed { stderr, .. } => {
                 let stderr = stderr.to_lowercase();
                 stderr.contains("could not resolve to an issue")
@@ -130,6 +137,26 @@ async fn run_with_timeout(
     Ok(String::from_utf8_lossy(&out).trim_end().to_string())
 }
 
+/// `path` without what an agent may write: relative or empty entries, and those
+/// written or resolving inside `roots`. Kept entries are resolved, so a link
+/// changed later is not followed.
+fn host_path(path: &OsStr, roots: &[PathBuf]) -> OsString {
+    let inside = |p: &Path| {
+        roots
+            .iter()
+            .any(|r| p.starts_with(r) || r.canonicalize().is_ok_and(|r| p.starts_with(r)))
+    };
+    let kept = std::env::split_paths(path)
+        .filter(|p| p.is_absolute() && !inside(p))
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| !inside(p));
+    match std::env::join_paths(kept) {
+        // An empty PATH means the current directory.
+        Ok(kept) if !kept.is_empty() => kept,
+        _ => "/dev/null".into(),
+    }
+}
+
 /// `run_with_timeout`'s stdout as the bytes the command wrote.
 async fn run_bytes(
     program: &Path,
@@ -141,6 +168,13 @@ async fn run_bytes(
     let shown = args.join(" ");
     let name = program.display().to_string();
     let mut cmd = Command::new(program);
+    // The command runs in a worktree an agent wrote, with Provefab's credentials.
+    if let Some(path) = std::env::var_os("PATH") {
+        // `cwd` is not enough: other tasks' worktrees and scratch live in the home.
+        let mut roots = vec![crate::paths::Paths::from_env().home];
+        roots.extend(cwd.map(Path::to_path_buf));
+        cmd.env("PATH", host_path(&path, &roots));
+    }
     cmd.args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -282,7 +316,7 @@ impl Git {
         self.exclude_provefab_dir(path).await
     }
 
-    /// Adds `.provefab/` (stage outputs mirrored into the worktree) to the
+    /// Adds `.provefab/` (never part of a task's change) to the
     /// repository's `info/exclude`, so neither `git status` nor a commit sees it.
     async fn exclude_provefab_dir(&self, worktree: &Path) -> Result<(), ForgeError> {
         let common = self
@@ -444,31 +478,106 @@ impl Git {
         Ok(self
             .git(
                 worktree,
-                &["status", "--porcelain", "--untracked-files=all"],
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    // Same reason as `add_all`: `dirty` never enters a nested repository.
+                    "--ignore-submodules=dirty",
+                ],
             )
             .await?
             .is_empty())
     }
 
-    /// Stages everything and commits. `None` when there is nothing to commit.
+    /// `git add -A` that never runs git inside a nested repository: git would
+    /// obey that repository's config (`core.fsmonitor`, filters), which agent or
+    /// gate code can write. `update-index` only reads the commit it points to.
+    async fn add_all(&self, worktree: &Path) -> Result<(), ForgeError> {
+        let listed = self.git(worktree, &["ls-files", "-s", "-z"]).await?;
+        let nested: Vec<&str> = nul_fields(&listed)
+            .filter(|entry| entry.starts_with("160000 "))
+            .filter_map(|entry| Some(entry.split_once('\t')?.1))
+            .collect();
+        let excluded: Vec<String> = nested
+            .iter()
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect();
+        let mut args = vec!["ls-files", "-s", "-z", "--", "."];
+        args.extend(excluded.iter().map(String::as_str));
+        // A name that is not UTF-8, or that git normalizes, would not match its exclusion.
+        let kept = self.git(worktree, &args).await?;
+        if nul_fields(&kept).any(|entry| entry.starts_with("160000 ")) {
+            return Err(ForgeError::Parse(
+                "git ls-files".to_string(),
+                "a nested repository has a name that cannot be excluded".to_string(),
+            ));
+        }
+        let mut args = vec!["add", "-A", "--", "."];
+        args.extend(excluded.iter().map(String::as_str));
+        self.git(worktree, &args).await?;
+        if !nested.is_empty() {
+            let mut args = vec!["update-index", "--remove", "--"];
+            args.extend(&nested);
+            self.git(worktree, &args).await?;
+        }
+        Ok(())
+    }
+
+    /// Stages everything and returns the staged paths.
+    async fn stage(&self, worktree: &Path) -> Result<String, ForgeError> {
+        self.add_all(worktree).await?;
+        // `.provefab/` is in info/exclude; if a repo's own .gitignore re-includes it,
+        // unstage it anyway. (A pathspec cannot do this: git refuses to name an
+        // ignored path, even to exclude it.)
+        // `--no-renames`: a protected file moved away must be listed too.
+        let args = ["diff", "--cached", "--name-only", "--no-renames", "-z"];
+        let mut staged = self.git(worktree, &args).await?;
+        if staged.split('\0').any(|p| p.starts_with(".provefab/")) {
+            self.git(worktree, &["reset", "-q", "--", ".provefab"])
+                .await?;
+            staged = self.git(worktree, &args).await?;
+        }
+        Ok(staged)
+    }
+
+    /// The tree `commit_all` would commit now. The index is put back, so a gate
+    /// that reads `git diff` or `git status` sees the same as before.
+    pub async fn tree(&self, worktree: &Path) -> Result<String, ForgeError> {
+        self.stage(worktree).await?;
+        let tree = self.git(worktree, &["write-tree"]).await?;
+        self.git(worktree, &["reset", "-q"]).await?;
+        Ok(tree)
+    }
+
+    /// Commits everything, only if it is still `tree` (what the gates checked)
+    /// and touches no protected file. `None` when there is nothing to commit.
     pub async fn commit_all(
         &self,
         worktree: &Path,
         message: &str,
+        tree: &str,
     ) -> Result<Option<String>, ForgeError> {
-        self.git(worktree, &["add", "-A"]).await?;
-        // `.provefab/` is in info/exclude; if a repo's own .gitignore re-includes it,
-        // unstage it anyway. (A pathspec cannot do this: git refuses to name an
-        // ignored path, even to exclude it.)
-        let mut staged = self
-            .git(worktree, &["diff", "--cached", "--name-only"])
-            .await?;
-        if staged.lines().any(|p| p.starts_with(".provefab/")) {
-            self.git(worktree, &["reset", "-q", "--", ".provefab"])
-                .await?;
-            staged = self
-                .git(worktree, &["diff", "--cached", "--name-only"])
-                .await?;
+        let staged = self.stage(worktree).await?;
+        let now = self.git(worktree, &["write-tree"]).await?;
+        let protected: Vec<String> = nul_fields(&staged)
+            .filter(|p| crate::guard::paths::protected(Path::new(p)).is_some())
+            .map(shown_path)
+            .collect();
+        let refused = if !protected.is_empty() {
+            Some(ForgeError::Protected(protected))
+        } else if now != tree {
+            let args = ["diff-tree", "-r", "--name-only", "-z", tree, &now];
+            let moved = self.git(worktree, &args).await?;
+            Some(ForgeError::Moved(
+                nul_fields(&moved).map(shown_path).collect(),
+            ))
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            self.git(worktree, &["reset", "-q"]).await?;
+            return Err(e);
         }
         if staged.trim().is_empty() {
             return Ok(None);
@@ -545,10 +654,10 @@ impl Git {
         let out = self
             .git(
                 repo,
-                &["diff", "--no-renames", "--name-only", from, to, "--"],
+                &["diff", "--no-renames", "--name-only", "-z", from, to, "--"],
             )
             .await?;
-        Ok(out.lines().map(str::to_string).collect())
+        Ok(nul_fields(&out).map(str::to_string).collect())
     }
 
     /// Hex SHA-256 of `path`'s bytes as committed at `rev`, `None` when that
@@ -561,9 +670,9 @@ impl Git {
     ) -> Result<Option<String>, ForgeError> {
         use sha2::{Digest, Sha256};
         let listed = self
-            .git(repo, &["ls-tree", "--name-only", rev, "--", path])
+            .git(repo, &["ls-tree", "-z", "--name-only", rev, "--", path])
             .await?;
-        if listed.trim() != path {
+        if nul_fields(&listed).next() != Some(path) {
             return Ok(None);
         }
         let spec = format!("{rev}:{path}");
@@ -675,9 +784,9 @@ impl Git {
         path: &str,
     ) -> Result<Option<String>, ForgeError> {
         let listed = self
-            .git(repo, &["ls-tree", "--name-only", rev, "--", path])
+            .git(repo, &["ls-tree", "-z", "--name-only", rev, "--", path])
             .await?;
-        if listed.trim() != path {
+        if nul_fields(&listed).next() != Some(path) {
             return Ok(None);
         }
         self.git(repo, &["show", &format!("{rev}:{path}")])
@@ -756,10 +865,10 @@ impl Git {
         let out = self
             .git(
                 worktree,
-                &["diff", "--name-status", &format!("{base}...HEAD")],
+                &["diff", "--name-status", "-z", &format!("{base}...HEAD")],
             )
             .await?;
-        Ok(out.lines().filter_map(Change::parse).collect())
+        Ok(Change::parse_all(&out))
     }
 
     pub async fn diff(&self, worktree: &Path, base: &str) -> Result<String, ForgeError> {
@@ -774,28 +883,43 @@ impl Git {
         base: &str,
     ) -> Result<Vec<(Option<u32>, Option<u32>, String)>, ForgeError> {
         let out = self
-            .git(worktree, &["diff", "--numstat", &format!("{base}...HEAD")])
+            .git(
+                worktree,
+                &["diff", "--numstat", "-z", &format!("{base}...HEAD")],
+            )
             .await?;
         Ok(parse_numstat(&out))
     }
 }
 
-/// Parses `git diff --numstat` output: one `added\tremoved\tpath` line per
-/// file, or `-\t-\tpath` for a binary file.
-fn parse_numstat(out: &str) -> Vec<(Option<u32>, Option<u32>, String)> {
-    out.lines()
-        .filter(|l| !l.is_empty())
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let added = parts.next()?.parse().ok();
-            let removed = parts.next()?.parse().ok();
-            let path = parts.next()?.to_string();
-            Some((added, removed, path))
-        })
-        .collect()
+/// The entries of git's `-z` output. Without `-z` git quotes and escapes unusual
+/// names, so a path would no longer match the globs it is compared with.
+fn nul_fields(out: &str) -> impl Iterator<Item = &str> {
+    out.split('\0').filter(|f| !f.is_empty())
 }
 
-/// One line of `git diff --name-status`.
+/// Parses `git diff --numstat -z`: `added\tremoved\tpath` per file (`-` for a
+/// binary file), or an empty path then the old and new paths for a rename.
+fn parse_numstat(out: &str) -> Vec<(Option<u32>, Option<u32>, String)> {
+    let mut fields = nul_fields(out);
+    let mut rows = Vec::new();
+    while let Some(entry) = fields.next() {
+        let mut parts = entry.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            fields.nth(1).unwrap_or_default()
+        } else {
+            path
+        };
+        rows.push((added.parse().ok(), removed.parse().ok(), path.to_string()));
+    }
+    rows
+}
+
+/// One entry of `git diff --name-status -z`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Change {
     /// `A`, `M`, `D`, `R` (renamed), `C` (copied), ...
@@ -814,20 +938,29 @@ impl Change {
         }
     }
 
-    fn parse(line: &str) -> Option<Self> {
-        let mut parts = line.split('\t');
-        let status = parts.next()?.chars().next()?;
-        let rest: Vec<&str> = parts.collect();
-        match rest.as_slice() {
-            [path] => Some(Change::new(status, path)),
-            [from, path] => Some(Change {
-                status,
-                path: path.to_string(),
-                from: Some(from.to_string()),
-            }),
-            _ => None,
+    fn parse_all(out: &str) -> Vec<Self> {
+        let mut fields = nul_fields(out);
+        let mut changes = Vec::new();
+        while let Some(status) = fields.next().and_then(|s| s.chars().next()) {
+            let Some(first) = fields.next() else { break };
+            let mut change = Change::new(status, first);
+            if matches!(status, 'R' | 'C') {
+                let Some(path) = fields.next() else { break };
+                change.from = Some(std::mem::replace(&mut change.path, path.to_string()));
+            }
+            changes.push(change);
         }
+        changes
     }
+}
+
+/// A path as a Markdown code span. A name may hold newlines and backticks, which
+/// would let the change's author write Markdown into Provefab's own text.
+pub(crate) fn shown_path(path: &str) -> String {
+    format!(
+        "`{}`",
+        path.replace(|c: char| c.is_control() || c == '`', "?")
+    )
 }
 
 fn is_test_path(path: &str) -> bool {
@@ -917,14 +1050,18 @@ pub fn weakened_tests(changed: &[Change], diff: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for c in changed {
         if c.status == 'D' && is_test_path(&c.path) {
-            found.push(format!("deleted test file `{}`", c.path));
+            found.push(format!("deleted test file {}", shown_path(&c.path)));
         }
         if c.status == 'R'
             && let Some(from) = &c.from
             && is_test_path(from)
             && !is_test_path(&c.path)
         {
-            found.push(format!("moved test file `{from}` to `{}`", c.path));
+            found.push(format!(
+                "moved test file {} to {}",
+                shown_path(from),
+                shown_path(&c.path)
+            ));
         }
     }
     let mut file = String::new();
@@ -944,7 +1081,11 @@ pub fn weakened_tests(changed: &[Change], diff: &str) -> Vec<String> {
         for marker in DISABLE_MARKERS {
             let applies = in_test || (is_rust && marker == "#[ignore");
             if applies && has_marker(added, marker) {
-                found.push(format!("`{file}` adds `{}`", marker.trim_end_matches('(')));
+                found.push(format!(
+                    "{} adds `{}`",
+                    shown_path(&file),
+                    marker.trim_end_matches('(')
+                ));
                 break;
             }
         }
@@ -983,6 +1124,22 @@ pub struct Comment {
     pub body: String,
     /// RFC 3339, as GitHub reports it; sorts correctly as a string.
     pub created_at: String,
+}
+
+impl Comment {
+    /// A repository owner, organization member or collaborator.
+    pub fn from_collaborator(&self) -> bool {
+        matches!(
+            self.association.as_str(),
+            "OWNER" | "MEMBER" | "COLLABORATOR"
+        )
+    }
+
+    /// May steer a task opened by `author`, a login of the same service as the
+    /// comment. A deleted account reads as an empty login and matches nobody.
+    pub fn may_steer(&self, author: &str) -> bool {
+        self.from_collaborator() || (!author.is_empty() && self.author == author)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1796,6 +1953,11 @@ mod tests {
         assert_eq!(with_prefix(&once), once);
     }
 
+    async fn commit(g: &Git, wt: &Path, message: &str) -> Result<Option<String>, ForgeError> {
+        let tree = g.tree(wt).await?;
+        g.commit_all(wt, message, &tree).await
+    }
+
     fn git() -> Git {
         Git {
             program: "git".into(),
@@ -1972,6 +2134,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn host_path_drops_what_an_agent_may_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        for sub in ["home/worktrees/2/bin", "tools", "work"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        link(d.join("tools"), d.join("work/link")).unwrap();
+        link(d.join("tools"), d.join("alias")).unwrap();
+        link(d.join("home/worktrees/2/bin"), d.join("into")).unwrap();
+        let roots = [d.join("home"), d.join("work")];
+        for (entry, kept) in [
+            (d.join("home/worktrees/2/bin"), None),
+            (d.join("work/link"), None),
+            (d.join("into"), None),
+            (d.join("missing"), None),
+            ("tools".into(), None),
+            (d.join("tools"), Some(d.join("tools"))),
+            (d.join("alias"), Some(d.join("tools"))),
+        ] {
+            let want = kept.unwrap_or_else(|| "/dev/null".into());
+            assert_eq!(host_path(entry.as_os_str(), &roots), want, "{entry:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_git_is_never_taken_from_the_worktree() {
+        const ROOT: &str = "PROVEFAB_TEST_HOST_GIT";
+        if let Some(work) = std::env::var_os(ROOT) {
+            let work = PathBuf::from(work);
+            run(Path::new("git"), Some(&work), &["--version"], None)
+                .await
+                .unwrap();
+            // Without a directory of its own (gh), the home is still refused.
+            run(Path::new("git"), None, &["--version"], None)
+                .await
+                .unwrap();
+            assert!(!work.join("executed").exists());
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        for git in ["bin/git", "git"] {
+            let git = dir.path().join(git);
+            std::fs::write(&git, "#!/bin/sh\ntouch executed\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let inside = dir.path().join("bin");
+        for first in ["bin", ".", "", inside.to_str().unwrap()] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "forge::tests::host_git_is_never_taken_from_the_worktree",
+                ])
+                .env(ROOT, dir.path())
+                .env("PROVEFAB_HOME", dir.path())
+                .current_dir(dir.path())
+                .env(
+                    "PATH",
+                    format!("{first}:{}", std::env::var("PATH").unwrap()),
+                )
+                .status()
+                .unwrap();
+            assert!(status.success(), "PATH entry {first:?}");
+        }
+    }
+
     async fn sh(cwd: &Path, script: &str) {
         let ok = Command::new("sh")
             .arg("-c")
@@ -2012,14 +2243,10 @@ mod tests {
         g.worktree_add(&repo, &wt, "provefab/1-x", "main")
             .await
             .unwrap(); // idempotent
-        assert_eq!(g.commit_all(&wt, "nothing").await.unwrap(), None);
+        assert_eq!(commit(&g, &wt, "nothing").await.unwrap(), None);
         std::fs::write(wt.join("b.txt"), "b").unwrap();
         std::fs::remove_file(wt.join("tests/t.rs")).unwrap();
-        let sha = g
-            .commit_all(&wt, "provefab: fix #1")
-            .await
-            .unwrap()
-            .unwrap();
+        let sha = commit(&g, &wt, "provefab: fix #1").await.unwrap().unwrap();
         assert_eq!(sha.len(), 40);
         g.push(&wt, "provefab/1-x").await.unwrap();
         let remote = run(
@@ -2071,13 +2298,111 @@ mod tests {
         }
         sh(&repo, "git config core.hooksPath .husky").await;
         std::fs::write(wt.join("b.txt"), "b").unwrap();
-        g.commit_all(&wt, "provefab: x").await.unwrap().unwrap();
+        commit(&g, &wt, "provefab: x").await.unwrap().unwrap();
         g.push(&wt, "provefab/2-x").await.unwrap();
         assert!(
             !marker.exists(),
             "{}",
             std::fs::read_to_string(&marker).unwrap_or_default()
         );
+    }
+
+    /// Security audit: agent or gate code can leave a nested repository whose
+    /// config names a command; Provefab's git must never run it.
+    #[tokio::test]
+    async fn nested_repository_config_is_never_executed() {
+        for config in ["core.fsmonitor", "filter.p.clean"] {
+            let (dir, repo) = repo().await;
+            let wt = dir.path().join("wt-nested");
+            let g = git();
+            g.worktree_add(&repo, &wt, "provefab/9-x", "main")
+                .await
+                .unwrap();
+            let marker = dir.path().join("marker");
+            sh(
+                &wt,
+                &format!(
+                    "git init -q sub && cd sub && echo a > a && git add a \
+                     && git -c user.name=t -c user.email=t@t commit -q -m n && cd .. \
+                     && mkdir store && mv sub/.git store/git && echo 'gitdir: ../store/git' > sub/.git \
+                     && echo 'store/' >> \"$(git rev-parse --git-common-dir)/info/exclude\" \
+                     && git --git-dir=store/git config core.worktree ../../sub \
+                     && git --git-dir=store/git config {config} 'touch {m}; cat'",
+                    m = marker.display()
+                ),
+            )
+            .await;
+            commit(&g, &wt, "one").await.unwrap().unwrap();
+            // Same size as the commit, so git must read (and filter) the content.
+            sh(
+                &wt,
+                "echo 'a filter=p' > sub/.gitattributes && echo b > sub/a && echo f > f",
+            )
+            .await;
+            let _ = std::fs::remove_file(&marker);
+            commit(&g, &wt, "two").await.unwrap().unwrap();
+            assert!(g.clean(&wt).await.unwrap());
+            assert!(!marker.exists(), "{config}");
+            // A moved pointer, then a removed one, are still committed.
+            sh(
+                &wt,
+                "git -C sub -c core.fsmonitor=false -c user.name=t -c user.email=t@t \
+                 commit -q --allow-empty -m bump",
+            )
+            .await;
+            commit(&g, &wt, "three").await.unwrap().unwrap();
+            std::fs::remove_dir_all(wt.join("sub")).unwrap();
+            commit(&g, &wt, "four").await.unwrap().unwrap();
+            assert_eq!(
+                g.changed_files(&wt, "main").await.unwrap(),
+                vec![Change::new('A', "f")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nested_repository_whose_name_cannot_be_excluded_stops_the_commit() {
+        let (dir, repo) = repo().await;
+        let wt = dir.path().join("wt-bytes");
+        let g = git();
+        g.worktree_add(&repo, &wt, "provefab/10-x", "main")
+            .await
+            .unwrap();
+        sh(
+            &wt,
+            "printf '160000 %s 0\\tsub\\377\\0' $(git rev-parse HEAD) | git update-index -z --index-info",
+        )
+        .await;
+        let err = commit(&g, &wt, "x").await.unwrap_err();
+        assert!(err.to_string().contains("cannot be excluded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn protected_files_are_never_committed() {
+        let (dir, repo) = repo().await;
+        let wt = dir.path().join("wt-protected");
+        let g = git();
+        sh(&repo, "mkdir -p .github/workflows && echo on: push > .github/workflows/ci.yml && git add -A && git commit -qm ci").await;
+        g.worktree_add(&repo, &wt, "provefab/11-x", "main")
+            .await
+            .unwrap();
+        for change in [
+            "mkdir -p .github/Workflows && echo x > .github/Workflows/new.yml",
+            "mv .github/workflows/ci.yml moved.yml",
+            "echo k > server.pem",
+            "echo k > .env.local",
+        ] {
+            sh(&wt, change).await;
+            let err = commit(&g, &wt, "x").await.unwrap_err();
+            assert!(matches!(err, ForgeError::Protected(_)), "{change}: {err}");
+            sh(
+                &wt,
+                "git diff --cached --quiet && git checkout -q . && git clean -qfd",
+            )
+            .await;
+        }
+        std::fs::write(wt.join("ok.txt"), "x").unwrap();
+        commit(&g, &wt, "x").await.unwrap().unwrap();
     }
 
     /// Seen 2026-09-26: two tasks creating worktrees from `origin/main` at once
@@ -2093,7 +2418,7 @@ mod tests {
             .await
             .unwrap();
         std::fs::write(wt.join("c.txt"), "c").unwrap();
-        g.commit_all(&wt, "x").await.unwrap().unwrap();
+        commit(&g, &wt, "x").await.unwrap().unwrap();
         g.push(&wt, "provefab/3-x").await.unwrap();
         let config = std::fs::read_to_string(repo.join(".git/config")).unwrap();
         assert!(!config.contains("[branch \"provefab/3-x\"]"), "{config}");
@@ -2102,10 +2427,11 @@ mod tests {
     #[test]
     fn parse_numstat_reads_binary_rows_as_none() {
         assert_eq!(
-            parse_numstat("1\t2\ta.rs\n-\t-\tbin.dat"),
+            parse_numstat("1\t2\ta.rs\0-\t-\tbin.dat\x003\t0\t\0old.rs\0new.rs\0"),
             vec![
                 (Some(1), Some(2), "a.rs".to_string()),
                 (None, None, "bin.dat".to_string()),
+                (Some(3), Some(0), "new.rs".to_string()),
             ]
         );
         assert_eq!(parse_numstat(""), vec![]);
@@ -2170,7 +2496,7 @@ mod tests {
     #[tokio::test]
     async fn git_failures_carry_stderr() {
         let dir = tempfile::tempdir().unwrap();
-        let err = git().commit_all(dir.path(), "x").await.unwrap_err();
+        let err = commit(&git(), dir.path(), "x").await.unwrap_err();
         assert!(
             matches!(&err, ForgeError::Failed { stderr, .. } if stderr.contains("not a git repository")),
             "{err}"
@@ -2610,14 +2936,67 @@ mod tests {
     /// Final review I5: a test file renamed out of the test folders is flagged.
     #[test]
     fn review_i5_test_moved_out_of_tests_is_flagged() {
-        let moved = Change::parse("R100\ttests/parser.rs\tsrc/parser_old.rs").unwrap();
+        let moved = Change::parse_all("R100\0tests/parser.rs\0src/parser_old.rs\0").remove(0);
         assert_eq!(moved.from.as_deref(), Some("tests/parser.rs"));
         assert_eq!(
             weakened_tests(&[moved], ""),
             vec!["moved test file `tests/parser.rs` to `src/parser_old.rs`"]
         );
-        let kept = Change::parse("R090\ttests/a.rs\ttests/b.rs").unwrap();
+        let kept = Change::parse_all("R090\0tests/a.rs\0tests/b.rs\0").remove(0);
         assert!(weakened_tests(&[kept], "").is_empty());
+    }
+
+    /// Security audit: git quotes unusual names unless asked for `-z`, and a
+    /// quoted path escapes every risk glob.
+    #[tokio::test]
+    async fn unusual_file_names_still_match_the_risk_globs() {
+        let (_dir, repo) = repo().await;
+        sh(
+            &repo,
+            "printf 'x\\n%.0s' 1 2 3 4 5 6 > plain.txt && git add -A && git commit -q -m base \
+             && git checkout -q -b x && mkdir -p .github/workflows 'é' \
+             && echo a > '.github/workflows/é.yml' && echo b > '.github/workflows/a\"b.yml' \
+             && echo c > 'é/Cargo.toml' && git mv plain.txt 'café.sql' \
+             && git add -A && git commit -q -m x",
+        )
+        .await;
+        let g = git();
+        let mut changed = g.changed_files(&repo, "main").await.unwrap();
+        changed.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            changed,
+            vec![
+                Change::new('A', ".github/workflows/a\"b.yml"),
+                Change::new('A', ".github/workflows/é.yml"),
+                Change {
+                    status: 'R',
+                    path: "café.sql".into(),
+                    from: Some("plain.txt".into()),
+                },
+                Change::new('A', "é/Cargo.toml"),
+            ]
+        );
+        for (path, glob) in [
+            (&changed[0].path, ".github/**"),
+            (&changed[1].path, ".github/**"),
+            (&changed[2].path, "**/*.sql"),
+            (&changed[3].path, "**/Cargo.toml"),
+        ] {
+            assert!(crate::risk::glob_match(glob, path), "{glob} {path}");
+        }
+        assert_eq!(
+            g.show_file(&repo, "x", "é/Cargo.toml").await.unwrap(),
+            Some("c".into())
+        );
+    }
+
+    #[test]
+    fn a_file_name_cannot_write_markdown() {
+        let deleted = Change::new('D', "tests/a`\n\n@x [y](z)\n.rs");
+        assert_eq!(
+            weakened_tests(&[deleted], ""),
+            vec!["deleted test file `tests/a???@x [y](z)?.rs`"]
+        );
     }
 
     /// Final review I6: `.provefab/` (stage outputs) is never committed.
@@ -2632,7 +3011,7 @@ mod tests {
         std::fs::create_dir(wt.join(".provefab")).unwrap();
         std::fs::write(wt.join(".provefab/plan.md"), "plan").unwrap();
         std::fs::write(wt.join("n.txt"), "n").unwrap();
-        g.commit_all(&wt, "provefab: 6").await.unwrap().unwrap();
+        commit(&g, &wt, "provefab: 6").await.unwrap().unwrap();
         assert_eq!(
             g.changed_files(&wt, "main").await.unwrap(),
             vec![Change::new('A', "n.txt")]

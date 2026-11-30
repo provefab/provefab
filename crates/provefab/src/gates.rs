@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_workers::{SCRUBBED_ENV, ToolProfile, apply_worker_env, prepare_git_hooks};
+use agent_workers::{SCRUBBED_ENV, ToolProfile, TreeGuard, apply_worker_env, prepare_git_hooks};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const TAIL_CHARS: usize = 4000;
@@ -205,7 +205,11 @@ async fn run_gate(
         Ok(c) => c,
         Err(e) => return failed(format!("could not start: {e}")),
     };
-    let pid = child.id().and_then(|p| i32::try_from(p).ok());
+    // Dropped with this future when the gate is cancelled, so its tree dies too.
+    let tree = child
+        .id()
+        .and_then(|p| i32::try_from(p).ok())
+        .map(TreeGuard::new);
     let capture = Arc::new(Mutex::new(Capture::default()));
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -217,7 +221,7 @@ async fn run_gate(
     // The gate ends when its process exits, not when every inheritor of its
     // pipes closes them (a leaked background server must not fake a timeout).
     let status = tokio::time::timeout(timeout, child.wait()).await;
-    kill_group(pid);
+    drop(tree);
     let drained = tokio::time::timeout(DRAIN, async {
         for r in &mut readers {
             let _ = r.await;
@@ -258,15 +262,6 @@ async fn run_gate(
             failing_tests,
             error_lines,
         },
-    }
-}
-
-fn kill_group(pid: Option<i32>) {
-    if let Some(pid) = pid.filter(|p| *p > 1) {
-        // SAFETY: kill(2) on the process group created with process_group(0); ESRCH if gone.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
     }
 }
 
@@ -606,6 +601,46 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// Security audit: a cancelled gate (the service is stopping) leaves nothing
+    /// running, not even a command that moved to its own process group.
+    #[tokio::test]
+    async fn a_cancelled_gate_leaves_no_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let policy = agent_workers::SandboxPolicy {
+            runtime: crate::testkit::fake_srt(runtime.path()),
+            ..Default::default()
+        };
+        // `set -m` gives each background job its own group.
+        let gate = "set -m; (sleep 3; touch own-group) & set +m; \
+                    (sleep 3; touch same-group) & touch started; sleep 30";
+        let (worktree, scratch_path) = (dir.path().to_owned(), scratch.path().to_owned());
+        let run = tokio::spawn(async move {
+            run_gates(
+                &worktree,
+                &[gate.to_string()],
+                Duration::from_secs(60),
+                &scratch_path,
+                &policy,
+            )
+            .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("started").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the gate never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!dir.path().join("same-group").exists());
+        assert!(!dir.path().join("own-group").exists());
     }
 
     /// Final review I4: the score reads the whole output of each stream, not a shared tail.

@@ -490,8 +490,7 @@ where
         let keys = self.store.finding_keys(task.id).await?;
         for c in comments.iter().filter(|c| !is_bot_comment(&c.body)) {
             let comment = format!("{}@{}", c.author, c.created_at);
-            let authorized = c.author == task.author
-                || matches!(c.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR");
+            let authorized = c.may_steer(task.github_author());
             for parsed in parse_commands(&c.body) {
                 let ignored = |why: &str| Event::CommandIgnored {
                     comment: comment.clone(),

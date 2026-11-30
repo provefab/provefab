@@ -11,21 +11,7 @@ use agent_workers::{
 };
 use serde_json::json;
 
-// HOME isolation belongs to the test subprocess, never global mutation in parallel tests.
-fn with_clean_home(test: &str) -> bool {
-    if std::env::var_os("PROVEFAB_CLEAN_TEST_HOME").is_some() {
-        return false;
-    }
-    let home = tempfile::tempdir().unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env("HOME", home.path())
-        .env("PROVEFAB_CLEAN_TEST_HOME", "1")
-        .status()
-        .unwrap();
-    assert!(status.success());
-    true
-}
+include!("support/clean_home.rs");
 
 struct Fake {
     dir: tempfile::TempDir,
@@ -375,6 +361,9 @@ fn codex(fake: &Fake) -> CodexWorker {
 
 #[tokio::test]
 async fn codex_worker_end_to_end() {
+    if with_clean_home("codex_worker_end_to_end") {
+        return;
+    }
     let fake = Fake::new(CODEX_STREAM, 0, 0);
     let wt = tempfile::tempdir().unwrap();
     let mut req = request(wt.path(), true);
@@ -400,6 +389,9 @@ async fn codex_worker_end_to_end() {
 
 #[tokio::test]
 async fn codex_worker_without_a_completed_turn_is_a_crash() {
+    if with_clean_home("codex_worker_without_a_completed_turn_is_a_crash") {
+        return;
+    }
     let fake = Fake::new(r#"{"type":"thread.started","thread_id":"t"}"#, 0, 0);
     let wt = tempfile::tempdir().unwrap();
     let (result, _) = run(&codex(&fake), &request(wt.path(), false)).await;
@@ -414,6 +406,9 @@ async fn codex_worker_without_a_completed_turn_is_a_crash() {
 /// then completes is a completed stage, not a provider error or a rate limit.
 #[tokio::test]
 async fn review_5_codex_retried_error_then_completed_turn_is_completed() {
+    if with_clean_home("review_5_codex_retried_error_then_completed_turn_is_completed") {
+        return;
+    }
     let stream = concat!(
         r#"{"type":"turn.started"}"#,
         "\n",
@@ -570,6 +565,9 @@ async fn claude_host_state_refuses_before_agent_start() {
 
 #[tokio::test]
 async fn env_shebang_ignores_external_path_aliases_to_writable_interpreters() {
+    if with_clean_home("env_shebang_ignores_external_path_aliases_to_writable_interpreters") {
+        return;
+    }
     const ROOT: &str = "PROVEFAB_TEST_INTERPRETER_ROOT";
     const MODE: &str = "PROVEFAB_TEST_INTERPRETER_MODE";
     if let Some(root) = std::env::var_os(ROOT) {

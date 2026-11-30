@@ -2,7 +2,7 @@
 //! time (spec §2.2, §3.3). `--dry-run` classifies and routes only (§3.4 item 5).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::task::JoinSet;
@@ -182,6 +182,154 @@ where
     })
 }
 
+/// The tasks something is stepping right now: workers, the repository passes
+/// and the inline steps all claim a task before touching it.
+type InFlight = Arc<Mutex<HashSet<i64>>>;
+
+/// Held while a task is stepped; dropping it frees the task (panic included).
+struct Claim(InFlight, i64);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// `None` when the task is already claimed: leave it for the next tick.
+fn claim(set: &InFlight, id: i64) -> Option<Claim> {
+    set.lock()
+        .unwrap()
+        .insert(id)
+        .then(|| Claim(set.clone(), id))
+}
+
+/// One repository's poll: intake, needs-info replies, post-merge checks and
+/// the PR watch. Spawned beside the stages: it can last as long as the
+/// post-merge commands, and must not hold back the workers or the stop signal.
+async fn repo_pass<R, O, H>(p: &Pipeline<R, O, H>, repo: &RepoConfig, in_flight: &InFlight)
+where
+    R: StageRunner + Sync,
+    O: Oracle + Sync,
+    H: Hub + Sync,
+{
+    match poll(&p.hub, repo, &p.store).await {
+        Ok(ids) if !ids.is_empty() => {
+            eprintln!(
+                "provefab: {} new issue(s) queued from {}",
+                ids.len(),
+                repo.slug
+            )
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("provefab: intake for {} failed: {e}", repo.slug),
+    }
+    match crate::pr_review::poll_prs(&p.hub, repo, &p.store).await {
+        Ok(ids) if !ids.is_empty() => eprintln!(
+            "provefab: {} pull request review(s) queued from {}",
+            ids.len(),
+            repo.slug
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "provefab: pull request intake for {} failed: {}",
+            repo.slug,
+            crate::rules::redact_credentials(&e.to_string())
+        ),
+    }
+    for t in listed(p, &[TaskState::NeedsInfo]).await {
+        // A task a runner just parked may still be posting its question (review I2).
+        if repo_of(&p.config, &t.repo).is_some_and(|r| r.slug == repo.slug)
+            && let Some(_claim) = claim(in_flight, t.id)
+        {
+            let result = p.step(t.id).await;
+            if should_report(t.state, &result) {
+                report(t.id, result);
+            }
+        }
+    }
+    // Post-merge rows advance on every poll, whatever the task's state: a
+    // reopen moves the task out of `PrOpen` but its check must still finish
+    // (final review F2). No claim on purpose: a check only reads the task and
+    // takes the repo lock for git work. The hourly throttle below is for the
+    // reopen watch only (spec section 5).
+    let open = p
+        .store
+        .tasks_with_open_post_merge()
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("provefab: could not list post-merge checks: {e}");
+            Vec::new()
+        });
+    for id in open {
+        match p.store.task(id).await {
+            Ok(Some(t)) if repo_of(&p.config, &t.repo).is_some_and(|r| r.slug == repo.slug) => {
+                if let Err(e) = p.process_post_merge(t.id).await {
+                    eprintln!("provefab: post-merge verification for task {}: {e}", t.id);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("provefab: task {id}: {e}"),
+        }
+    }
+    // Merged, closed or reopened: the PR watcher (D52). A parked
+    // review is still watched for its end (PR review pre-flight S2).
+    let mut watched = listed(p, &[TaskState::PrOpen]).await;
+    watched.extend(
+        listed(p, &[TaskState::NeedsYou, TaskState::Failed])
+            .await
+            .into_iter()
+            .filter(|t| {
+                t.mode == crate::task::TaskMode::PrReview && t.pr_state.as_deref() == Some("open")
+            }),
+    );
+    for t in watched {
+        if repo_of(&p.config, &t.repo).is_some_and(|r| r.slug == repo.slug)
+            && let Some(_claim) = claim(in_flight, t.id)
+        {
+            // An ended review costs no GitHub call (PR review plan decision 12).
+            if t.mode == crate::task::TaskMode::PrReview && t.pr_state.as_deref() != Some("open") {
+                continue;
+            }
+            // After the merge only a reopen matters: check hourly (Plan 4 review I2).
+            if matches!(t.pr_state.as_deref(), Some("merged" | "done")) {
+                let recent = p
+                    .store
+                    .last_output(t.id, "watched_at")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|w| w["at"].as_i64())
+                    .is_some_and(|at| crate::store::now() - at < 3600);
+                if recent {
+                    continue;
+                }
+                let stamp = serde_json::json!({"at": crate::store::now()});
+                if let Err(e) = p.store.record_output(t.id, "watched_at", &stamp).await {
+                    eprintln!("provefab: task {}: {e}", t.id);
+                }
+            }
+            let result = p.watch_pr(t.id).await;
+            if should_report(t.state, &result) {
+                report(t.id, result);
+            }
+        }
+    }
+}
+
+fn pass_ended(
+    done: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+    pass_of: &mut HashMap<tokio::task::Id, String>,
+) {
+    let id = match &done {
+        Ok((id, ())) => *id,
+        Err(e) => e.id(),
+    };
+    let slug = pass_of.remove(&id).unwrap_or_default();
+    if let Err(e) = done {
+        eprintln!("provefab: the poll of {slug} panicked: {}", panic_text(e));
+    }
+}
+
 /// Runs until `stop` resolves (Ctrl-C in `main`), or, with `once`, until
 /// nothing can move. On stop, running stages are cancelled: dropping them
 /// kills their process trees (D26), and the tasks resume on the next run.
@@ -239,10 +387,10 @@ where
     }
     let workers = opts.workers.max(1);
     let mut next_poll: HashMap<String, Instant> = HashMap::new();
-    let mut in_flight: HashSet<i64> = HashSet::new();
+    let in_flight = InFlight::default();
     let mut set: JoinSet<Result<TaskState, PipelineError>> = JoinSet::new();
     // Which task each spawned runner drives, so a panic can be traced back (review I5).
-    let mut running: HashMap<tokio::task::Id, i64> = HashMap::new();
+    let mut running: HashMap<tokio::task::Id, Claim> = HashMap::new();
     // Errored tasks wait before the next try (under `once`, the run ends first).
     let mut failures: HashMap<i64, u32> = HashMap::new();
     let mut retry_at: HashMap<i64, Instant> = HashMap::new();
@@ -250,6 +398,8 @@ where
     let mut clock = PeriodicClock::default();
     let mut periodic: JoinSet<()> = JoinSet::new();
     let mut periodic_of: HashMap<tokio::task::Id, String> = HashMap::new();
+    let mut passes: JoinSet<()> = JoinSet::new();
+    let mut pass_of: HashMap<tokio::task::Id, String> = HashMap::new();
     loop {
         p.refresh_prices().await;
         // Repository rules spec §7: the policy's daily work, beside the queue.
@@ -289,133 +439,24 @@ where
         }
         clock.ticked(t);
         if !(opts.once && polled_once) {
-            p.retry_pending(&in_flight).await;
-            // Post-merge rows advance on every poll, whatever the task's state: a
-            // reopen moves the task out of `PrOpen` but its check must still finish
-            // (final review F2). Tasks a worker is driving are included on purpose:
-            // a check only reads the task and takes the repo lock for git work.
-            let post_merge: Vec<crate::store::TaskRow> =
-                match p.store.tasks_with_open_post_merge().await {
-                    Ok(ids) => {
-                        let mut tasks = Vec::new();
-                        for id in ids {
-                            match p.store.task(id).await {
-                                Ok(Some(t)) => tasks.push(t),
-                                Ok(None) => {}
-                                Err(e) => eprintln!("provefab: task {id}: {e}"),
-                            }
-                        }
-                        tasks
-                    }
-                    Err(e) => {
-                        eprintln!("provefab: could not list post-merge checks: {e}");
-                        Vec::new()
-                    }
-                };
+            p.retry_pending(|id| claim(&in_flight, id)).await;
             for repo in &p.config.repos {
                 let due = next_poll
                     .get(&repo.slug)
                     .is_none_or(|t| Instant::now() >= *t);
-                if !due {
+                // Never two passes of one repository at once.
+                if !due || pass_of.values().any(|s| *s == repo.slug) {
                     continue;
                 }
                 next_poll.insert(repo.slug.clone(), Instant::now() + repo.poll_interval);
-                match poll(&p.hub, repo, &p.store).await {
-                    Ok(ids) if !ids.is_empty() => {
-                        eprintln!(
-                            "provefab: {} new issue(s) queued from {}",
-                            ids.len(),
-                            repo.slug
-                        )
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("provefab: intake for {} failed: {e}", repo.slug),
-                }
-                match crate::pr_review::poll_prs(&p.hub, repo, &p.store).await {
-                    Ok(ids) if !ids.is_empty() => eprintln!(
-                        "provefab: {} pull request review(s) queued from {}",
-                        ids.len(),
-                        repo.slug
-                    ),
-                    Ok(_) => {}
-                    Err(e) => eprintln!(
-                        "provefab: pull request intake for {} failed: {}",
-                        repo.slug,
-                        crate::rules::redact_credentials(&e.to_string())
-                    ),
-                }
-                for t in listed(&p, &[TaskState::NeedsInfo]).await {
-                    // A task a runner just parked may still be posting its question (review I2).
-                    if !in_flight.contains(&t.id)
-                        && repo_of(&p.config, &t.repo).is_some_and(|r| r.slug == repo.slug)
-                    {
-                        let result = p.step(t.id).await;
-                        if should_report(t.state, &result) {
-                            report(t.id, result);
-                        }
-                    }
-                }
-                // Once per task: each task belongs to one repository. The hourly
-                // throttle below is for the reopen watch only (spec section 5).
-                for t in &post_merge {
-                    if repo_of(&p.config, &t.repo).is_some_and(|r| r.slug == repo.slug)
-                        && let Err(e) = p.process_post_merge(t.id).await
-                    {
-                        eprintln!("provefab: post-merge verification for task {}: {e}", t.id);
-                    }
-                }
-                // Merged, closed or reopened: the PR watcher (D52). A parked
-                // review is still watched for its end (PR review pre-flight S2).
-                let mut watched = listed(&p, &[TaskState::PrOpen]).await;
-                watched.extend(
-                    listed(&p, &[TaskState::NeedsYou, TaskState::Failed])
-                        .await
-                        .into_iter()
-                        .filter(|t| {
-                            t.mode == crate::task::TaskMode::PrReview
-                                && t.pr_state.as_deref() == Some("open")
-                        }),
-                );
-                for t in watched {
-                    if !in_flight.contains(&t.id)
-                        && repo_of(&p.config, &t.repo).is_some_and(|r| r.slug == repo.slug)
-                    {
-                        // An ended review costs no GitHub call (PR review plan decision 12).
-                        if t.mode == crate::task::TaskMode::PrReview
-                            && t.pr_state.as_deref() != Some("open")
-                        {
-                            continue;
-                        }
-                        // After the merge only a reopen matters: check hourly (Plan 4 review I2).
-                        if matches!(t.pr_state.as_deref(), Some("merged" | "done")) {
-                            let recent = p
-                                .store
-                                .last_output(t.id, "watched_at")
-                                .await
-                                .ok()
-                                .flatten()
-                                .and_then(|w| w["at"].as_i64())
-                                .is_some_and(|at| crate::store::now() - at < 3600);
-                            if recent {
-                                continue;
-                            }
-                            let stamp = serde_json::json!({"at": crate::store::now()});
-                            if let Err(e) = p.store.record_output(t.id, "watched_at", &stamp).await
-                            {
-                                eprintln!("provefab: task {}: {e}", t.id);
-                            }
-                        }
-                        let result = p.watch_pr(t.id).await;
-                        if should_report(t.state, &result) {
-                            report(t.id, result);
-                        }
-                    }
-                }
+                let (pc, rc, claims) = (p.clone(), repo.clone(), in_flight.clone());
+                let handle = passes.spawn(async move { repo_pass(&pc, &rc, &claims).await });
+                pass_of.insert(handle.id(), repo.slug.clone());
             }
             polled_once = true;
         }
         for t in listed(&p, &[TaskState::Waiting]).await {
-            if !in_flight.contains(&t.id) {
+            if let Some(_claim) = claim(&in_flight, t.id) {
                 let result = p.step(t.id).await;
                 if should_report(t.state, &result) {
                     report(t.id, result);
@@ -427,16 +468,18 @@ where
                 break;
             }
             let backing_off = retry_at.get(&t.id).is_some_and(|at| Instant::now() < *at);
-            if backing_off || in_flight.contains(&t.id) {
+            if backing_off {
                 continue;
             }
-            in_flight.insert(t.id);
+            let Some(claim) = claim(&in_flight, t.id) else {
+                continue;
+            };
             let p = p.clone();
             let id = t.id;
             let handle = set.spawn(async move { p.drive(id).await });
-            running.insert(handle.id(), id);
+            running.insert(handle.id(), claim);
         }
-        if opts.once && set.is_empty() {
+        if opts.once && set.is_empty() && passes.is_empty() {
             // `--once` ends with the periodic calls it started.
             while periodic.join_next().await.is_some() {}
             return Ok(());
@@ -447,8 +490,9 @@ where
                     Ok((tid, r)) => (tid, Ok(r)),
                     Err(e) => (e.id(), Err(e)),
                 };
-                let Some(id) = running.remove(&tid) else { continue };
-                in_flight.remove(&id);
+                let Some(claim) = running.remove(&tid) else { continue };
+                let id = claim.1;
+                drop(claim);
                 match result {
                     Ok(Ok(state)) => {
                         failures.remove(&id);
@@ -471,13 +515,16 @@ where
                     }
                 }
             },
+            Some(done) = passes.join_next_with_id() => pass_ended(done, &mut pass_of),
             _ = tokio::time::sleep(TICK) => {}
             _ = &mut stop => {
                 eprintln!("provefab: stopping; running stages are cancelled and resume on the next run");
                 set.abort_all();
                 periodic.abort_all();
+                passes.abort_all();
                 while set.join_next().await.is_some() {}
                 while periodic.join_next().await.is_some() {}
+                while passes.join_next().await.is_some() {}
                 return Ok(());
             }
         }
