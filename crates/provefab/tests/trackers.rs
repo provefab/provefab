@@ -241,7 +241,7 @@ async fn a_pending_effect_of_a_ticket_is_not_replayed_to_github() {
     assert_eq!(p.park(id, "stopped", "").await.unwrap(), NeedsYou);
     assert_eq!(p.store.pending_github().await.unwrap().len(), 2);
     p.config.repos.clear();
-    p.retry_pending(&std::collections::HashSet::new()).await;
+    p.retry_pending(|_| Some(())).await;
     nothing_written(&p);
     // Kept: restoring the repository replays them to its tracker.
     assert_eq!(p.store.pending_github().await.unwrap().len(), 2);

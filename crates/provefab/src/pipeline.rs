@@ -910,12 +910,12 @@ where
     }
 
     /// Retries stored `pending_github` effects, oldest first (spec §3.2): a
-    /// task still driven by a runner (`skip`) is left for the next poll, so
+    /// task something else is stepping (`claim` answers `None`) is left for the next poll, so
     /// its own effects are not reordered around this retry; once a task's
     /// retry fails, its later effects wait too, so posting order stays
     /// correct. Deletes each row that succeeds. Store errors are logged, not
     /// propagated: one bad read must not end `provefab run` (review I4).
-    pub async fn retry_pending(&self, skip: &HashSet<i64>) {
+    pub async fn retry_pending<G>(&self, claim: impl Fn(i64) -> Option<G>) {
         let pending = match self.store.pending_github().await {
             Ok(p) => p,
             Err(e) => {
@@ -925,9 +925,12 @@ where
         };
         let mut failed: HashSet<i64> = HashSet::new();
         for (row_id, task_id, effect) in pending {
-            if skip.contains(&task_id) || failed.contains(&task_id) {
+            if failed.contains(&task_id) {
                 continue;
             }
+            let Some(_claim) = claim(task_id) else {
+                continue;
+            };
             // Kept, not replayed: restoring the repository's tracker sends it
             // to the right issue (final review I1).
             let why = match self.store.task(task_id).await {

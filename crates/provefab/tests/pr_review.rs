@@ -1,7 +1,6 @@
 #![cfg(feature = "testkit")]
 //! Reviewing pull requests people wrote (docs/specs/2026-10-02-pr-review-design.md).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use provefab::config::RepoConfig;
@@ -391,7 +390,7 @@ async fn a_jira_repository_never_hears_about_a_pull_request_review() {
         .store(1, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(p.drive(id).await.unwrap(), Failed);
     assert!(pr_comments(&p).is_empty(), "GitHub refused the first try");
-    p.retry_pending(&HashSet::new()).await;
+    p.retry_pending(|_| Some(())).await;
     let comments = pr_comments(&p);
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].1, "https://github.com/o/r/pull/12");
