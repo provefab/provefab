@@ -469,6 +469,16 @@ impl Git {
             .iter()
             .map(|path| format!(":(exclude,literal){path}"))
             .collect();
+        let mut args = vec!["ls-files", "-s", "-z", "--", "."];
+        args.extend(excluded.iter().map(String::as_str));
+        // A name that is not UTF-8, or that git normalizes, would not match its exclusion.
+        let kept = self.git(worktree, &args).await?;
+        if nul_fields(&kept).any(|entry| entry.starts_with("160000 ")) {
+            return Err(ForgeError::Parse(
+                "git ls-files".to_string(),
+                "a nested repository has a name that cannot be excluded".to_string(),
+            ));
+        }
         let mut args = vec!["add", "-A", "--", "."];
         args.extend(excluded.iter().map(String::as_str));
         self.git(worktree, &args).await?;
@@ -2190,6 +2200,23 @@ mod tests {
                 vec![Change::new('A', "f")]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_nested_repository_whose_name_cannot_be_excluded_stops_the_commit() {
+        let (dir, repo) = repo().await;
+        let wt = dir.path().join("wt-bytes");
+        let g = git();
+        g.worktree_add(&repo, &wt, "provefab/10-x", "main")
+            .await
+            .unwrap();
+        sh(
+            &wt,
+            "printf '160000 %s 0\\tsub\\377\\0' $(git rev-parse HEAD) | git update-index -z --index-info",
+        )
+        .await;
+        let err = g.commit_all(&wt, "x").await.unwrap_err();
+        assert!(err.to_string().contains("cannot be excluded"), "{err}");
     }
 
     /// Seen 2026-09-26: two tasks creating worktrees from `origin/main` at once
