@@ -319,6 +319,8 @@ impl CodexState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("../tests/support/clean_home.rs");
     use crate::process::NO_TOOLS_ENV;
     use serde_json::json;
     use std::time::Duration;
@@ -452,6 +454,9 @@ mod tests {
 
     #[test]
     fn implicit_codex_context_refuses_before_executable_probe() {
+        if with_clean_home("codex::tests::implicit_codex_context_refuses_before_executable_probe") {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let work = root.path().join("work");

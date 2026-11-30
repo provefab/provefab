@@ -393,6 +393,8 @@ impl AppServer {
 mod tests {
     use super::*;
 
+    include!("../../agent-workers/tests/support/clean_home.rs");
+
     #[tokio::test]
     async fn implicit_context_refuses_before_app_server_probe() {
         use std::os::unix::fs::PermissionsExt;
@@ -419,6 +421,11 @@ mod tests {
 
     #[tokio::test]
     async fn app_server_uses_checked_cwd_and_disables_implicit_context() {
+        if with_clean_home(
+            "codex_setup::tests::app_server_uses_checked_cwd_and_disables_implicit_context",
+        ) {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
@@ -491,6 +498,9 @@ mod tests {
 
     #[tokio::test]
     async fn unreviewed_codex_version_never_starts_app_server() {
+        if with_clean_home("codex_setup::tests::unreviewed_codex_version_never_starts_app_server") {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -522,6 +532,10 @@ mod tests {
 
     #[tokio::test]
     async fn per_run_check_refuses_other_enabled_trusted_hooks() {
+        if with_clean_home("codex_setup::tests::per_run_check_refuses_other_enabled_trusted_hooks")
+        {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
