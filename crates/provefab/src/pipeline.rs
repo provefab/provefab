@@ -2279,16 +2279,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
             .and_then(|v| serde_json::from_value(v).ok()))
     }
 
-    /// Mirrors a stage answer into the worktree's git-ignored `.provefab/` (spec §3.2).
-    fn mirror(wt: &Path, name: &str, value: &Value) {
-        let dir = wt.join(".provefab");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(
-            dir.join(format!("{name}.json")),
-            serde_json::to_string_pretty(value).unwrap_or_default(),
-        );
-    }
-
     /// A plan or review stage failed to produce its answer (spec §3.4 item 3):
     /// retry, escalate once, then give up.
     pub(crate) async fn stage_failed(
@@ -2343,11 +2333,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
         // worker run is spent re-planning.
         if let Some(p) = self.plan_of_this_pass(task).await? {
             let kind = task.kind.unwrap_or(TaskKind::Feature);
-            Self::mirror(
-                &wt,
-                "plan",
-                &serde_json::to_value(&p).unwrap_or(Value::Null),
-            );
             return self.plan_ready(task, repo, &wt, kind, &p).await;
         }
         let (model, slot) = match self.claim(task, Stage::Plan).await? {
@@ -2429,7 +2414,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
                 }],
             )
             .await?;
-        Self::mirror(&wt, "plan", &value);
         self.plan_ready(task, repo, &wt, kind, &plan).await
     }
 
@@ -3252,7 +3236,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
                 &review.findings,
             )
             .await?;
-        Self::mirror(&wt, "review", &value);
         if review.verdict == ReviewVerdict::Changes {
             if task.review_rounds + 1 > self.config.limits.review_rounds {
                 let why = format!(

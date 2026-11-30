@@ -145,7 +145,7 @@ async fn happy_path_opens_a_pr_from_a_pushed_branch() {
         &["show", "provefab/7-add-a-feature-file:feature.txt"],
     );
     assert_eq!(pushed, "done");
-    // The mirrored plan stays out of the commit.
+    // `.provefab/` stays out of the commit.
     let files = git(
         &f.origin,
         &[
@@ -162,6 +162,30 @@ async fn happy_path_opens_a_pr_from_a_pushed_branch() {
     );
     let t = p.store.task(id).await.unwrap().unwrap();
     assert_eq!(t.pr_url.as_deref(), Some("https://github.com/o/r/pull/8"));
+}
+
+/// Security audit: gate code owns the worktree, so the host never writes through
+/// a symlink left there.
+#[tokio::test]
+async fn a_symlink_left_by_a_gate_is_never_written_through() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target");
+    std::fs::write(&target, "untouched").unwrap();
+    let link = format!(
+        "mkdir -p .provefab && ln -sf {0} .provefab/review.json && ln -sf {0} .provefab/plan.json",
+        target.display()
+    );
+    let f = fixture(&[&link]);
+    let p = pipeline(
+        &f,
+        Box::new(happy),
+        FakeOracle::default(),
+        FakeHub::new("x"),
+    )
+    .await;
+    let id = queue(&p).await;
+    assert_eq!(p.drive(id).await.unwrap(), PrOpen);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
 }
 
 #[tokio::test]
