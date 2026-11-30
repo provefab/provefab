@@ -137,12 +137,19 @@ async fn run_with_timeout(
     Ok(String::from_utf8_lossy(&out).trim_end().to_string())
 }
 
-/// `path` without the entries that resolve inside `cwd`: relative, empty, or under it.
-fn host_path(path: &OsStr, cwd: Option<&Path>) -> OsString {
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let cwd = cwd.map(real);
+/// `path` without what an agent may write: relative or empty entries, and those
+/// written or resolving inside `roots`. Kept entries are resolved, so a link
+/// changed later is not followed.
+fn host_path(path: &OsStr, roots: &[PathBuf]) -> OsString {
+    let inside = |p: &Path| {
+        roots
+            .iter()
+            .any(|r| p.starts_with(r) || r.canonicalize().is_ok_and(|r| p.starts_with(r)))
+    };
     let kept = std::env::split_paths(path)
-        .filter(|p| p.is_absolute() && !cwd.as_ref().is_some_and(|c| real(p).starts_with(c)));
+        .filter(|p| p.is_absolute() && !inside(p))
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| !inside(p));
     match std::env::join_paths(kept) {
         // An empty PATH means the current directory.
         Ok(kept) if !kept.is_empty() => kept,
@@ -163,7 +170,10 @@ async fn run_bytes(
     let mut cmd = Command::new(program);
     // The command runs in a worktree an agent wrote, with Provefab's credentials.
     if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("PATH", host_path(&path, cwd));
+        // `cwd` is not enough: other tasks' worktrees and scratch live in the home.
+        let mut roots = vec![crate::paths::Paths::from_env().home];
+        roots.extend(cwd.map(Path::to_path_buf));
+        cmd.env("PATH", host_path(&path, &roots));
     }
     cmd.args(args)
         .stdin(if stdin.is_some() {
@@ -2124,12 +2134,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn host_path_drops_what_an_agent_may_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        for sub in ["home/worktrees/2/bin", "tools", "work"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        link(d.join("tools"), d.join("work/link")).unwrap();
+        link(d.join("tools"), d.join("alias")).unwrap();
+        link(d.join("home/worktrees/2/bin"), d.join("into")).unwrap();
+        let roots = [d.join("home"), d.join("work")];
+        for (entry, kept) in [
+            (d.join("home/worktrees/2/bin"), None),
+            (d.join("work/link"), None),
+            (d.join("into"), None),
+            (d.join("missing"), None),
+            ("tools".into(), None),
+            (d.join("tools"), Some(d.join("tools"))),
+            (d.join("alias"), Some(d.join("tools"))),
+        ] {
+            let want = kept.unwrap_or_else(|| "/dev/null".into());
+            assert_eq!(host_path(entry.as_os_str(), &roots), want, "{entry:?}");
+        }
+    }
+
     #[tokio::test]
     async fn host_git_is_never_taken_from_the_worktree() {
         const ROOT: &str = "PROVEFAB_TEST_HOST_GIT";
         if let Some(work) = std::env::var_os(ROOT) {
             let work = PathBuf::from(work);
             run(Path::new("git"), Some(&work), &["--version"], None)
+                .await
+                .unwrap();
+            // Without a directory of its own (gh), the home is still refused.
+            run(Path::new("git"), None, &["--version"], None)
                 .await
                 .unwrap();
             assert!(!work.join("executed").exists());
@@ -2151,6 +2191,8 @@ mod tests {
                     "forge::tests::host_git_is_never_taken_from_the_worktree",
                 ])
                 .env(ROOT, dir.path())
+                .env("PROVEFAB_HOME", dir.path())
+                .current_dir(dir.path())
                 .env(
                     "PATH",
                     format!("{first}:{}", std::env::var("PATH").unwrap()),
