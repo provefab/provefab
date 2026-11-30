@@ -15,6 +15,9 @@ use crate::post_merge::{CheckState, FailedCommand, FailureKind, bounded};
 use crate::record::{Disposition, Event, FindingRow, RULE_VERSION, Rule, StoredEvent};
 use crate::task::{TaskKind, TaskMode, TaskState};
 
+/// The output kind holding the issue text its label or `provefab add` approved.
+pub const APPROVED_ISSUE: &str = "approved_issue";
+
 /// Which maintenance runs prune deletes (one `?`: the cutoff). The latest run
 /// of each repository and kind is the one `last_maintenance_run` returns. A
 /// macro so queries stay `&'static str` through `concat!`.
@@ -292,6 +295,16 @@ impl Store {
     /// Queues an issue. `None` when the issue URL is already known (intake is idempotent).
     pub async fn add_issue(&self, issue: &NewIssue) -> Result<Option<i64>, StoreError> {
         self.insert_task(issue, TaskMode::Issue, &[]).await
+    }
+
+    /// `add_issue` with the approved text of the issue, in one transaction.
+    pub async fn add_approved_issue(
+        &self,
+        issue: &NewIssue,
+        text: &Value,
+    ) -> Result<Option<i64>, StoreError> {
+        self.insert_task(issue, TaskMode::Issue, &[(APPROVED_ISSUE, text)])
+            .await
     }
 
     /// Queues a review of pull request `pr.number` (PR review spec section 4),

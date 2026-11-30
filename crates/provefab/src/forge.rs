@@ -1116,6 +1116,17 @@ pub struct Issue {
     pub key: Option<String>,
 }
 
+/// Whether an issue's text is the one its label approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    Given(Issue),
+    /// Edited or renamed since (or in the same second as) the label was last
+    /// set at `labeled_at`; empty when that event could not be found.
+    Changed {
+        labeled_at: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Comment {
     pub author: String,
@@ -1216,6 +1227,12 @@ fn parse_comments(v: &Value) -> Vec<Comment> {
 pub struct Gh {
     pub program: PathBuf,
 }
+
+/// An issue's text with the times it was edited, renamed and labelled.
+const APPROVAL_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
+repository(owner: $owner, name: $name) { issue(number: $number) { title body lastEditedAt \
+labeled: timelineItems(last: 100, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } \
+renamed: timelineItems(last: 1, itemTypes: [RENAMED_TITLE_EVENT]) { nodes { ... on RenamedTitleEvent { createdAt } } } } } }";
 
 /// `gh issue list --limit` for [`Gh::labeled_issues`]: high enough that a
 /// backlog is never silently cut off, but still a single page.
@@ -1367,6 +1384,90 @@ impl Gh {
                 })
             })
             .collect())
+    }
+
+    /// `listed` with its current text, when nothing changed it since `label`
+    /// was set. Text and times come from one answer, so they cannot disagree.
+    pub async fn approved_issue(
+        &self,
+        slug: &str,
+        label: &str,
+        listed: &Issue,
+    ) -> Result<Approval, ForgeError> {
+        let what = "gh api graphql";
+        let bad = |why: &str| ForgeError::Parse(what.into(), why.into());
+        let (owner, name) = slug.split_once('/').ok_or_else(|| bad("bad slug"))?;
+        let out = self
+            .gh(
+                &[
+                    "api",
+                    "graphql",
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                    "-F",
+                    &format!("number={}", listed.number),
+                    "-f",
+                    &format!("query={APPROVAL_QUERY}"),
+                ],
+                None,
+            )
+            .await?;
+        let v = self.json(what, &out)?;
+        let i = v
+            .pointer("/data/repository/issue")
+            .filter(|i| i.is_object())
+            .ok_or_else(|| bad("no issue"))?;
+        let text = |key: &str| {
+            i[key]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| bad(&format!("no {key}")))
+        };
+        let (title, body) = (text("title")?, text("body")?);
+        let nodes = |key: &str| {
+            i[key]["nodes"]
+                .as_array()
+                .ok_or_else(|| bad(&format!("no {key}")))
+        };
+        let labeled_at = nodes("labeled")?
+            .iter()
+            .filter(|e| {
+                e["label"]["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(label))
+            })
+            .filter_map(|e| e["createdAt"].as_str())
+            .max()
+            .unwrap_or_default()
+            .to_string();
+        let edited = match &i["lastEditedAt"] {
+            Value::Null if i.get("lastEditedAt").is_some() => None,
+            Value::String(at) => Some(at.as_str()),
+            _ => return Err(bad("no lastEditedAt")),
+        };
+        let renamed = match nodes("renamed")?.last() {
+            Some(e) => Some(
+                e["createdAt"]
+                    .as_str()
+                    .ok_or_else(|| bad("no rename time"))?,
+            ),
+            None => None,
+        };
+        // RFC 3339 in UTC with seconds: text order is time order. A tie is refused.
+        if labeled_at.is_empty()
+            || edited
+                .max(renamed)
+                .is_some_and(|at| at >= labeled_at.as_str())
+        {
+            return Ok(Approval::Changed { labeled_at });
+        }
+        Ok(Approval::Given(Issue {
+            title,
+            body,
+            ..listed.clone()
+        }))
     }
 
     /// One issue, whatever its labels (for `provefab add` and for re-reading the body).
@@ -2538,6 +2639,98 @@ mod tests {
                 "provefab: o/r has 1000+ open issues labelled provefab; only the first 1000 are read"
                     .to_string()
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_label_approves_only_text_unchanged_since() {
+        const L: &str = "2026-11-30T10:00:00Z";
+        const BEFORE: &str = "2026-11-30T09:59:59Z";
+        const AFTER: &str = "2026-11-30T10:00:01Z";
+        let dir = tempfile::tempdir().unwrap();
+        let listed = Issue {
+            number: 7,
+            title: "old".into(),
+            body: "old".into(),
+            url: "https://github.com/o/r/issues/7".into(),
+            author: "alice".into(),
+            labels: vec!["provefab".into()],
+            key: None,
+        };
+        let ask = async |edited: Option<&str>, renamed: Option<&str>, label: &str| {
+            let renamed: Vec<_> = renamed
+                .iter()
+                .map(|at| serde_json::json!({"createdAt": at}))
+                .collect();
+            let v = serde_json::json!({"data": {"repository": {"issue": {
+                "title": "Crash", "body": "stack", "lastEditedAt": edited,
+                "labeled": {"nodes": [
+                    {"createdAt": "2026-11-29T10:00:00Z", "label": {"name": "provefab"}},
+                    {"createdAt": L, "label": {"name": label}},
+                    {"createdAt": "2026-12-01T10:00:00Z", "label": {"name": "bug"}},
+                ]},
+                "renamed": {"nodes": renamed},
+            }}}});
+            std::fs::write(dir.path().join("api.txt"), v.to_string()).unwrap();
+            fake_gh(dir.path(), "")
+                .approved_issue("o/r", "provefab", &listed)
+                .await
+                .unwrap()
+        };
+        for (edited, renamed) in [
+            (None, None),
+            (Some(BEFORE), None),
+            (None, Some(BEFORE)),
+            (Some(BEFORE), Some(BEFORE)),
+        ] {
+            // The text of the same answer, not the listed one.
+            let Approval::Given(i) = ask(edited, renamed, "Provefab").await else {
+                panic!("{edited:?} {renamed:?}");
+            };
+            assert_eq!((i.title.as_str(), i.body.as_str()), ("Crash", "stack"));
+        }
+        for (edited, renamed) in [
+            (Some(AFTER), None),
+            (None, Some(AFTER)),
+            (Some(L), None),
+            (None, Some(L)),
+            (Some(BEFORE), Some(AFTER)),
+            (Some(AFTER), Some(BEFORE)),
+        ] {
+            assert_eq!(
+                ask(edited, renamed, "provefab").await,
+                Approval::Changed {
+                    labeled_at: L.into()
+                },
+                "{edited:?} {renamed:?}"
+            );
+        }
+        // Anything unreadable is an error, never an approval.
+        for v in [
+            r#"{"data":{"repository":{"issue":null}}}"#,
+            r#"{"data":{"repository":{"issue":{"title":"t","body":"b","labeled":{"nodes":[]},"renamed":{"nodes":[]}}}}}"#,
+            "[]",
+        ] {
+            std::fs::write(dir.path().join("api.txt"), v).unwrap();
+            let got = fake_gh(dir.path(), "")
+                .approved_issue("o/r", "provefab", &listed)
+                .await;
+            assert!(got.is_err(), "{v}: {got:?}");
+        }
+        // No label event at all.
+        std::fs::write(
+            dir.path().join("api.txt"),
+            r#"{"data":{"repository":{"issue":{"title":"t","body":"b","lastEditedAt":null,"labeled":{"nodes":[]},"renamed":{"nodes":[]}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fake_gh(dir.path(), "")
+                .approved_issue("o/r", "provefab", &listed)
+                .await
+                .unwrap(),
+            Approval::Changed {
+                labeled_at: String::new()
+            }
         );
     }
 

@@ -52,7 +52,7 @@ What works best:
 
 On Jira and Linear, the reporter or creator and any workspace member may answer.
 
-`provefab add <url>` takes a GitHub issue, Jira ticket or Linear issue URL. On a stopped task it starts a **new pass** on a fresh branch from the base. Provefab keeps every blocking finding from earlier passes and puts the `provefab` label back.
+`provefab add <url>` takes a GitHub issue, Jira ticket or Linear issue URL. It takes the issue's current text: on a stopped task, it is the only way to make the next pass follow an edited issue. On a stopped task it starts a **new pass** on a fresh branch from the base. Provefab keeps every blocking finding from earlier passes and puts the `provefab` label back.
 
 ## Recording decisions on review findings
 

@@ -15,7 +15,9 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::agents::StageRunner;
 use crate::config::{Auth, Config, ModelEntry, RepoConfig, WorkerKind};
 use crate::cooldown::Cooldowns;
-use crate::forge::{Change, ForgeError, Git, PrState, branch_name, is_bot_comment, weakened_tests};
+use crate::forge::{
+    Change, ForgeError, Git, Issue, PrState, branch_name, is_bot_comment, weakened_tests,
+};
 use crate::gates::{GateReport, ProgressScore, run_gates};
 use crate::intake::new_replies;
 use crate::jevq::{IssueContext, Triage};
@@ -27,7 +29,9 @@ use crate::record::{Event, FindingRow, GateEntry, MergedBy, Rule, StoredEvent};
 use crate::risk::{self, Detected};
 use crate::router::{StageTiers, fallback_tiers, resolve_tier, select, stage_tiers};
 use crate::stage::{Finding, PlanOutput, ReviewOutput, ReviewVerdict, Severity, output_schema};
-use crate::store::{Also, StageRunRecord, Store, StoreError, TaskRow, Write, now, rfc3339};
+use crate::store::{
+    APPROVED_ISSUE, Also, StageRunRecord, Store, StoreError, TaskRow, Write, now, rfc3339,
+};
 use crate::task::{Stage, TaskKind, TaskMode, TaskState, Tier};
 
 /// Loop detector cadence and window (spec §4.3).
@@ -455,6 +459,8 @@ pub struct PassOptions {
     /// comments on a closed PR (D52).
     pub findings: Vec<Finding>,
 }
+
+const CLARIFICATIONS: &str = "\n\n## Clarifications from the issue thread\n\n";
 
 /// Starts a new pass on a parked task (D46, D50, D52): removes the worktree,
 /// counts the pass (its branch gets `-r<pass>`), keeps every finding, resets
@@ -1009,22 +1015,22 @@ where
                     .await;
             }
         };
-        let mut body = issue.body.clone();
+        let (title, mut body) = self.approved_text(task.id, &issue).await?;
         if let Some(c) = self.store.last_output(task.id, "clarifications").await?
             && let Some(text) = c["text"].as_str()
         {
-            body.push_str("\n\n## Clarifications from the issue thread\n\n");
+            body.push_str(CLARIFICATIONS);
             body.push_str(text);
         }
         self.store
             .record_output(
                 task.id,
                 "issue",
-                &json!({"title": issue.title, "body": body, "labels": issue.labels}),
+                &json!({"title": title, "body": body, "labels": issue.labels}),
             )
             .await?;
         let ctx = IssueContext {
-            title: issue.title.clone(),
+            title,
             body,
             labels: issue.labels.clone(),
             repo_language: None,
@@ -1069,6 +1075,45 @@ where
             &format!("classified as {}", kind.as_str()),
         )
         .await
+    }
+
+    /// The approved title and body: kept since intake, never re-read. A task
+    /// older than that keeps the text its last pass read, or reads it once.
+    async fn approved_text(
+        &self,
+        id: i64,
+        live: &Issue,
+    ) -> Result<(String, String), PipelineError> {
+        let text = |v: &Value| {
+            Some((
+                v["title"].as_str()?.to_string(),
+                v["body"].as_str()?.to_string(),
+            ))
+        };
+        let stored = self.store.last_output(id, APPROVED_ISSUE).await?;
+        if let Some(found) = stored.as_ref().and_then(text) {
+            return Ok(found);
+        }
+        let earlier = self.store.last_output(id, "issue").await?;
+        let (title, mut body) = earlier
+            .as_ref()
+            .and_then(text)
+            .unwrap_or_else(|| (live.title.clone(), live.body.clone()));
+        // That text already ends with its clarifications; `classify` adds them back.
+        if earlier.is_some()
+            && self
+                .store
+                .last_output(id, "clarifications")
+                .await?
+                .is_some()
+            && let Some(at) = body.rfind(CLARIFICATIONS)
+        {
+            body.truncate(at);
+        }
+        self.store
+            .record_output(id, APPROVED_ISSUE, &json!({"title": title, "body": body}))
+            .await?;
+        Ok((title, body))
     }
 
     async fn ask_for_info(

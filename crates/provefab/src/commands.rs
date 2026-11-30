@@ -17,7 +17,7 @@ use crate::ports::{Forge, Hub};
 use crate::post_merge::CheckState;
 use crate::record::{Event, MergedBy, StoredEvent, parse_date, redact_event, redact_text};
 use crate::secrets::{ANTHROPIC_ITEM, Name, SecretError, Secrets};
-use crate::store::{NewIssue, Store, StoreError};
+use crate::store::{APPROVED_ISSUE, NewIssue, Store, StoreError};
 use crate::task::{TaskMode, TaskState};
 use crate::tracker::{TicketUrl, TrackerKind, parse_ticket_url, split_key};
 
@@ -177,7 +177,8 @@ pub async fn add<H: Hub>(
         title: issue.title.clone(),
         author: issue.author.clone(),
     };
-    if let Some(id) = store.add_issue(&new).await? {
+    let text = crate::intake::approved_text(&issue);
+    if let Some(id) = store.add_approved_issue(&new, &text).await? {
         return Ok(format!("queued as task {id}"));
     }
     let task = store
@@ -191,6 +192,8 @@ pub async fn add<H: Hub>(
         )));
     }
     if task.state.is_terminal() || task.state == TaskState::NeedsInfo {
+        // The operator approves the text as it is now; nothing else does (intake).
+        store.record_output(task.id, APPROVED_ISSUE, &text).await?;
         // A new pass starts from `base` on a new branch (the pipeline suffixes it
         // with the pass number): the old worktree holds work that was rejected
         // or already shipped. Review findings stay in the store (D46).

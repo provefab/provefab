@@ -1473,3 +1473,82 @@ async fn sandbox_policy_reaches_plan_implement_review_and_gates() {
         assert!(seen.contains(&stage), "{seen:?}");
     }
 }
+
+/// The label approves a text once: a later edit of the issue reaches no pass,
+/// only `provefab add` approves a new one.
+#[tokio::test]
+async fn later_passes_work_from_the_approved_text() {
+    use provefab::commands::add;
+    let f = fixture(&["true"]);
+    let mut p = pipeline(
+        &f,
+        Box::new(happy),
+        FakeOracle::default(),
+        FakeHub::new("approved text"),
+    )
+    .await;
+    let url = "https://github.com/o/r/issues/7";
+    add(&p.store, &f.config, &p.hub, &p.git, &p.paths, url)
+        .await
+        .unwrap();
+    let id = p.store.task_by_url(url).await.unwrap().unwrap().id;
+    p.hub.issue.body = "edited text".into();
+    p.hub.issue.title = "edited title".into();
+    p.step(id).await.unwrap();
+    let read = p.store.last_output(id, "issue").await.unwrap().unwrap();
+    assert_eq!(
+        (read["title"].as_str(), read["body"].as_str()),
+        (Some("Add a feature file"), Some("approved text"))
+    );
+    p.store.transition(id, Failed, "test").await.unwrap();
+    add(&p.store, &f.config, &p.hub, &p.git, &p.paths, url)
+        .await
+        .unwrap();
+    p.step(id).await.unwrap();
+    assert_eq!(
+        p.oracle.classified.lock().unwrap().clone(),
+        ["approved text", "edited text"]
+    );
+}
+
+/// A task from before the approved text was kept: the text its last pass read
+/// stands, without doubling the clarifications that text ends with.
+#[tokio::test]
+async fn an_older_task_keeps_the_text_its_last_pass_read() {
+    let f = fixture(&["true"]);
+    let mut p = pipeline(
+        &f,
+        Box::new(happy),
+        FakeOracle::default(),
+        FakeHub::new("edited text"),
+    )
+    .await;
+    let id = queue(&p).await;
+    let header = "\n\n## Clarifications from the issue thread\n\n";
+    p.store
+        .record_output(
+            id,
+            "issue",
+            &serde_json::json!({"title": "t", "body": format!("first text{header}v2"), "labels": []}),
+        )
+        .await
+        .unwrap();
+    p.store
+        .record_output(
+            id,
+            "clarifications",
+            &serde_json::json!({"text": "v2\n\nv3"}),
+        )
+        .await
+        .unwrap();
+    p.step(id).await.unwrap();
+    p.hub.issue.body = "edited again".into();
+    p.store.transition(id, Failed, "test").await.unwrap();
+    p.store.transition(id, Queued, "test").await.unwrap();
+    p.step(id).await.unwrap();
+    let want = format!("first text{header}v2\n\nv3");
+    assert_eq!(
+        p.oracle.classified.lock().unwrap().clone(),
+        [want.clone(), want]
+    );
+}
