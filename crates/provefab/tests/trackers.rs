@@ -247,6 +247,37 @@ async fn a_pending_effect_of_a_ticket_is_not_replayed_to_github() {
     assert_eq!(p.store.pending_github().await.unwrap().len(), 2);
 }
 
+/// A tracker id is not a GitHub login: the same text on GitHub is someone else.
+#[tokio::test]
+async fn a_ticket_author_id_is_not_a_github_login() {
+    let (_f, p, id) = queued_ticket().await;
+    let mut task = p.store.task(id).await.unwrap().unwrap();
+    assert!(!task.author.is_empty());
+    assert_eq!(task.github_author(), "");
+    task.issue_key = None;
+    assert_eq!(task.github_author(), task.author);
+}
+
+#[tokio::test]
+async fn a_tracker_effect_that_keeps_failing_is_not_retried_at_once() {
+    use std::sync::atomic::Ordering;
+    let (_f, p, id) = queued_ticket().await;
+    p.hub.comment_failures.store(10, Ordering::SeqCst);
+    assert_eq!(p.park(id, "stopped", "").await.unwrap(), NeedsYou);
+    assert_eq!(p.hub.comment_failures.load(Ordering::SeqCst), 9);
+    for _ in 0..3 {
+        p.retry_pending(|_| Some(())).await;
+    }
+    assert_eq!(p.hub.comment_failures.load(Ordering::SeqCst), 8);
+    assert_eq!(p.store.pending_github().await.unwrap().len(), 2);
+    // Once the wait is over, the effects go out in order.
+    p.hub.comment_failures.store(0, Ordering::SeqCst);
+    p.effect_retries.lock().unwrap().get_mut(&id).unwrap().1 = std::time::Instant::now();
+    p.retry_pending(|_| Some(())).await;
+    assert!(p.store.pending_github().await.unwrap().is_empty());
+    assert!(p.effect_retries.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_task_that_disagrees_with_its_repository_tracker_stops_run_and_add() {
     use provefab::commands::{CommandError, tracker_history};

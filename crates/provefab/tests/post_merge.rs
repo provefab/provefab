@@ -924,6 +924,26 @@ async fn notices_and_the_revert_name_the_merged_pr_after_a_new_pr_opens() {
     assert!(!body.contains("pull/9"), "{body}");
 }
 
+/// Anyone can guess the next check id and paste its marker.
+#[tokio::test]
+async fn a_marker_pasted_by_a_stranger_does_not_hide_the_notice() {
+    let (_f, p, id, _) = setup(&["false"], "broken\n").await;
+    let mark = provefab::post_merge::marker(1);
+    p.hub.add_comment("mallory", &mark);
+    let stranger = p.hub.comments.lock().unwrap().last().unwrap().clone();
+    p.hub
+        .pr_statuses
+        .lock()
+        .unwrap()
+        .get_mut("https://github.com/o/r/pull/8")
+        .unwrap()
+        .comments
+        .push(stranger);
+    let c = drive(&p, id).await;
+    assert_eq!((c.id, c.state), (1, CheckState::Blocked));
+    assert_eq!((issue_markers(&p, 1), pr_markers(&p, 1)), (2, 2));
+}
+
 #[tokio::test]
 async fn a_failed_pr_comment_is_retried_without_a_second_issue_comment() {
     use std::sync::atomic::Ordering;

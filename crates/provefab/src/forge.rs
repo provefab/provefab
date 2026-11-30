@@ -3,6 +3,7 @@
 //! comments, labels and pull requests (spec §3.1, §3.2).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -136,6 +137,19 @@ async fn run_with_timeout(
     Ok(String::from_utf8_lossy(&out).trim_end().to_string())
 }
 
+/// `path` without the entries that resolve inside `cwd`: relative, empty, or under it.
+fn host_path(path: &OsStr, cwd: Option<&Path>) -> OsString {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let cwd = cwd.map(real);
+    let kept = std::env::split_paths(path)
+        .filter(|p| p.is_absolute() && !cwd.as_ref().is_some_and(|c| real(p).starts_with(c)));
+    match std::env::join_paths(kept) {
+        // An empty PATH means the current directory.
+        Ok(kept) if !kept.is_empty() => kept,
+        _ => "/dev/null".into(),
+    }
+}
+
 /// `run_with_timeout`'s stdout as the bytes the command wrote.
 async fn run_bytes(
     program: &Path,
@@ -147,6 +161,10 @@ async fn run_bytes(
     let shown = args.join(" ");
     let name = program.display().to_string();
     let mut cmd = Command::new(program);
+    // The command runs in a worktree an agent wrote, with Provefab's credentials.
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", host_path(&path, cwd));
+    }
     cmd.args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -1096,6 +1114,22 @@ pub struct Comment {
     pub body: String,
     /// RFC 3339, as GitHub reports it; sorts correctly as a string.
     pub created_at: String,
+}
+
+impl Comment {
+    /// A repository owner, organization member or collaborator.
+    pub fn from_collaborator(&self) -> bool {
+        matches!(
+            self.association.as_str(),
+            "OWNER" | "MEMBER" | "COLLABORATOR"
+        )
+    }
+
+    /// May steer a task opened by `author`, a login of the same service as the
+    /// comment. A deleted account reads as an empty login and matches nobody.
+    pub fn may_steer(&self, author: &str) -> bool {
+        self.from_collaborator() || (!author.is_empty() && self.author == author)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2088,6 +2122,43 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn host_git_is_never_taken_from_the_worktree() {
+        const ROOT: &str = "PROVEFAB_TEST_HOST_GIT";
+        if let Some(work) = std::env::var_os(ROOT) {
+            let work = PathBuf::from(work);
+            run(Path::new("git"), Some(&work), &["--version"], None)
+                .await
+                .unwrap();
+            assert!(!work.join("executed").exists());
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        for git in ["bin/git", "git"] {
+            let git = dir.path().join(git);
+            std::fs::write(&git, "#!/bin/sh\ntouch executed\n").unwrap();
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let inside = dir.path().join("bin");
+        for first in ["bin", ".", "", inside.to_str().unwrap()] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "forge::tests::host_git_is_never_taken_from_the_worktree",
+                ])
+                .env(ROOT, dir.path())
+                .env(
+                    "PATH",
+                    format!("{first}:{}", std::env::var("PATH").unwrap()),
+                )
+                .status()
+                .unwrap();
+            assert!(status.success(), "PATH entry {first:?}");
+        }
     }
 
     async fn sh(cwd: &Path, script: &str) {

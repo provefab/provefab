@@ -132,8 +132,7 @@ pub fn is_own_branch(head_ref: &str) -> bool {
 /// organization member or a collaborator. The pull request's author alone
 /// is not enough (spec decision 6), and Provefab's own comments never count.
 pub fn may_request(c: &Comment) -> bool {
-    !is_bot_comment(&c.body)
-        && matches!(c.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR")
+    !is_bot_comment(&c.body) && c.from_collaborator()
 }
 
 /// The newest `/provefab review` from someone who may ask, posted after

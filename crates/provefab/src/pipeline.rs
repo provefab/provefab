@@ -4,8 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_workers::{ExitReason, StageRequest, StageResult, ToolProfile, WorkerEvent};
 use serde_json::{Value, json};
@@ -65,6 +65,8 @@ pub struct Pipeline<R, O, H> {
     pub paths: Paths,
     pub config: Config,
     pub cooldowns: Mutex<Cooldowns>,
+    /// Per task: failed replays of its tracker effects, and when the next one may run.
+    pub effect_retries: Mutex<HashMap<i64, (u32, Instant)>>,
     /// Model prices for ordering each tier (D71, D73); refreshed daily.
     pub prices: std::sync::RwLock<crate::prices::PriceTable>,
     /// When the loop last tried to refresh prices, so a failure (offline)
@@ -612,6 +614,11 @@ async fn github<H: Hub>(
     Ok(())
 }
 
+/// The wait after the `n`th failed replay (from 0): 10 s, doubling up to one hour.
+fn effect_wait(n: u32) -> Duration {
+    Duration::from_secs((10u64 << n.min(9)).min(3600))
+}
+
 fn repro(plan: &PlanOutput) -> Option<String> {
     plan.repro_command
         .as_deref()
@@ -909,6 +916,14 @@ where
         Ok(())
     }
 
+    fn effect_waits(&self, task_id: i64) -> bool {
+        self.effect_retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&task_id)
+            .is_some_and(|(_, next)| Instant::now() < *next)
+    }
+
     /// Retries stored `pending_github` effects, oldest first (spec §3.2): a
     /// task something else is stepping (`claim` answers `None`) is left for the next poll, so
     /// its own effects are not reordered around this retry; once a task's
@@ -925,7 +940,7 @@ where
         };
         let mut failed: HashSet<i64> = HashSet::new();
         for (row_id, task_id, effect) in pending {
-            if failed.contains(&task_id) {
+            if failed.contains(&task_id) || self.effect_waits(task_id) {
                 continue;
             }
             let Some(_claim) = claim(task_id) else {
@@ -951,6 +966,10 @@ where
             }
             match apply_effect(&self.hub, &effect).await {
                 Ok(()) => {
+                    self.effect_retries
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&task_id);
                     if let Err(e) = self.store.delete_output(row_id).await {
                         eprintln!("provefab: could not clear a retried tracker effect: {e}");
                     }
@@ -961,6 +980,15 @@ where
                         crate::rules::redact_credentials(&e.to_string())
                     );
                     failed.insert(task_id);
+                    let mut retries = self
+                        .effect_retries
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let n = retries.get(&task_id).map_or(0, |(n, _)| *n);
+                    retries.insert(
+                        task_id,
+                        (n.saturating_add(1), Instant::now() + effect_wait(n)),
+                    );
                 }
             }
         }
@@ -1474,10 +1502,7 @@ Please reply with what should happen, what happens instead, and how to reproduce
                     .comments
                     .iter()
                     .filter(|c| !is_bot_comment(&c.body))
-                    .filter(|c| {
-                        c.author == task.author
-                            || matches!(c.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR")
-                    })
+                    .filter(|c| c.may_steer(task.github_author()))
                     // Command lines are dispositions, not change requests.
                     .map(|c| (c, crate::record::strip_commands(&c.body)))
                     .filter(|(_, body)| !body.is_empty())

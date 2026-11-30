@@ -515,6 +515,7 @@ async fn build_pipeline(
         paths: paths.clone(),
         config,
         cooldowns: Mutex::new(Cooldowns::default()),
+        effect_retries: Mutex::default(),
         prices: std::sync::RwLock::new(prices),
         price_attempt: std::sync::atomic::AtomicI64::new(0),
         repo_locks: Mutex::new(std::collections::HashMap::new()),

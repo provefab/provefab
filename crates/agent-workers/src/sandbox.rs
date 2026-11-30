@@ -619,11 +619,21 @@ pub(crate) fn prepare_request(
             ".aws",
             ".config/gcloud",
             ".config/gh",
+            ".config/git/credentials",
             ".git-credentials",
             ".netrc",
             ".npmrc",
         ] {
             out.sandbox.deny_read.push(home.join(path));
+        }
+    }
+    // The XDG specification ignores a relative value.
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        for path in ["gcloud", "gh", "git/credentials"] {
+            out.sandbox.deny_read.push(config.join(path));
         }
     }
     if let Some(auth) = std::env::var_os("PI_CODING_AGENT_DIR") {
@@ -1023,6 +1033,36 @@ mod tests {
             readonly.sandbox.json(&readonly, false)["filesystem"]["allowWrite"],
             serde_json::json!([req.session_dir.join("sandbox-tmp")])
         );
+    }
+    #[test]
+    fn git_and_gh_credentials_in_config_directories_are_denied() {
+        const ROOT: &str = "PROVEFAB_TEST_XDG_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let req = prepare_request(&request(&root), &[], &[]).unwrap();
+            for path in [
+                "home/.config/git/credentials",
+                "xdg/gh",
+                "xdg/git/credentials",
+            ] {
+                assert!(req.sandbox.deny_read.contains(&root.join(path)), "{path}");
+            }
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::tests::git_and_gh_credentials_in_config_directories_are_denied",
+                "--nocapture",
+            ])
+            .env(ROOT, &path)
+            .env("HOME", path.join("home"))
+            .env("XDG_CONFIG_HOME", path.join("xdg"))
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
     #[test]
     fn policy_worker_network_stays_strict_and_paths_roundtrip() {

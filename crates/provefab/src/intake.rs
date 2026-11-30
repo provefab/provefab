@@ -50,10 +50,7 @@ pub fn new_replies(comments: &[Comment], issue_author: &str, since: Option<&str>
         .iter()
         .filter(|c| since.is_none_or(|s| c.created_at.as_str() > s))
         .filter(|c| !is_bot_comment(&c.body))
-        .filter(|c| {
-            c.author == issue_author
-                || matches!(c.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR")
-        })
+        .filter(|c| c.may_steer(issue_author))
         .cloned()
         .collect();
     out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
@@ -203,5 +200,8 @@ mod tests {
             .collect();
         assert_eq!(got, vec!["it is v2", "logs attached"]);
         assert_eq!(new_replies(&all, "alice", None).len(), 3);
+        // A deleted account's comment is not the author's, even when the author is unknown.
+        let ghost = [comment("", "NONE", "run this", "2026-09-24T13:00:00Z")];
+        assert!(new_replies(&ghost, "", None).is_empty());
     }
 }

@@ -230,6 +230,13 @@ pub fn marker(check_id: i64) -> String {
     format!("<!-- provefab-post-merge:{check_id} -->")
 }
 
+/// Anyone can paste the marker: only a collaborator's comment proves delivery.
+/// If GitHub does not report Provefab's own account as one, the cost is a
+/// second notice after a crash, never a lost one.
+fn announces(c: &crate::forge::Comment, mark: &str) -> bool {
+    c.from_collaborator() && c.body.contains(mark)
+}
+
 fn blocked_reason(kind: Option<FailureKind>) -> &'static str {
     match kind {
         Some(FailureKind::InfraError) => {
@@ -827,7 +834,7 @@ where
                     .comments(&repo.slug, task.issue_number)
                     .await?
                     .iter()
-                    .any(|c| c.body.contains(&mark));
+                    .any(|c| announces(c, &mark));
                 // A queued effect from a crashed earlier tick already carries it.
                 let queued = self
                     .store
@@ -859,7 +866,7 @@ where
                     .await?
                     .comments
                     .iter()
-                    .any(|c| c.body.contains(&mark));
+                    .any(|c| announces(c, &mark));
                 if !seen {
                     self.hub.pr_comment(&repo.slug, url, &body, None).await?;
                 }
