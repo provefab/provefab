@@ -175,7 +175,7 @@ Provefab never commits `.provefab/` in a task's pull request, so the `rules` cat
 | `disable` | `[]` | Built-in categories to turn off, by name. |
 | `[repos.risk.categories.<name>]` | none | Adds a category, or extends a built-in of the same name. |
 | `paths` | required for a new category | Patterns of the category. For a built-in, they are added to its patterns. |
-| `checks` | `[]` | Commands run in the worktree, after your `gates`, when the category is detected. For a built-in, they replace its checks. A command already in `gates` runs once. Same timeout and rerun rules as gates; a failing check is an ordinary gate failure: the round goes back to implementation and counts toward the same attempt limit as other gates. |
+| `checks` | `[]` | Commands run in the worktree, after your `gates`, when the category is detected. For a built-in, they replace its checks. A command already in `gates` runs once. Same timeout and rerun rules as gates; a failing check is an ordinary gate failure: the round goes back to implementation and counts toward the same attempt limit as other gates. A check that changes files fails the round: it must pass on what was committed. |
 | `reviewer_tier` | `frontier` | `frontier` or `standard`: the tier of the review when the category is detected. `frontier` applies only when a frontier model from another provider than the implementer's is configured; otherwise the usual reviewer from another provider stays (see [Usage](usage.md#risk-aware-changes)). |
 
 ```toml

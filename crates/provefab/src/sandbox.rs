@@ -74,6 +74,8 @@ fn others(home: &Path, checkouts: &[PathBuf], keep: &[&Path]) -> io::Result<Vec<
         }
     };
     let mut found = checkouts.to_vec();
+    // `maintenance/ask` holds only empty directories, each the cwd of a running call.
+    found.push(home.join("maintenance/worktrees"));
     for dir in ["worktrees", "sessions", "post-merge"] {
         found.extend(children(home.join(dir))?);
     }
@@ -332,6 +334,7 @@ mod tests {
             "sessions/1/plan-0",
             "sessions/2/plan-0",
             "post-merge/3-verify",
+            "maintenance/worktrees",
             "repos/o/r",
             "repos/o/other",
         ] {
@@ -354,6 +357,7 @@ mod tests {
             "worktrees/2",
             "sessions/2",
             "post-merge/3-verify",
+            "maintenance/worktrees",
             "repos/o/other",
         ] {
             assert!(denied(home.join(d)), "{d}");

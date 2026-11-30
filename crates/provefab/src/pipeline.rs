@@ -3001,6 +3001,20 @@ Please reply with what should happen, what happens instead, and how to reproduce
             if let Some(state) = self.gate_failed(task, repo, &report).await? {
                 return Ok(Some(state));
             }
+            // They passed on the worktree: it must still be what was committed.
+            match self.git.clean(wt).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let why = "the risk checks did not run on the committed files";
+                    return self
+                        .failed_attempt(task, repo, "risk checks", (why, why), "", None)
+                        .await
+                        .map(Some);
+                }
+                Err(e) => {
+                    return self.failed(task, repo, "risk checks", &e).await.map(Some);
+                }
+            }
         }
         Ok(None)
     }
