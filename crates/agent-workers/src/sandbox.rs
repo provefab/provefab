@@ -746,12 +746,21 @@ pub fn trusted_path_target(
     worktree: &std::path::Path,
     temporary: &std::path::Path,
 ) -> Option<PathBuf> {
+    expand_outside(path, worktree, temporary).ok()
+}
+
+/// `NotFound` only when the path is broken before any step through a writable root.
+fn expand_outside(
+    path: &std::path::Path,
+    worktree: &std::path::Path,
+    temporary: &std::path::Path,
+) -> std::io::Result<PathBuf> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().ok()?.join(path)
+        std::env::current_dir()?.join(path)
     };
     let mut pending: VecDeque<OsString> = absolute
         .components()
@@ -775,26 +784,26 @@ pub fn trusted_path_target(
         // Check every expanded prefix BEFORE following a link. Canonicalizing the
         // whole path first would erase a writable intermediate alias to a safe file.
         if candidate.starts_with(worktree) || candidate.starts_with(temporary) {
-            return None;
+            return Err(invalid("path crosses a writable root"));
         }
-        let metadata = std::fs::symlink_metadata(&candidate).ok()?;
+        let metadata = std::fs::symlink_metadata(&candidate)?;
         if metadata.file_type().is_symlink() {
             links += 1;
             if links > 40 {
-                return None;
+                return Err(invalid("too many links"));
             }
-            let target = std::fs::read_link(&candidate).ok()?;
+            let target = std::fs::read_link(&candidate)?;
             for part in target.components().rev() {
                 pending.push_front(part.as_os_str().to_owned());
             }
         } else {
             if !pending.is_empty() && !metadata.is_dir() {
-                return None;
+                return Err(invalid("path crosses a file"));
             }
             prefix = candidate;
         }
     }
-    Some(prefix)
+    Ok(prefix)
 }
 
 /// Resolve PATH before changing cwd; omit directories with writable or uninspectable entries.
@@ -815,8 +824,13 @@ pub fn trusted_path(worktree: &std::path::Path, scratch: &std::path::Path) -> st
                 return false;
             };
             entries.all(|entry| {
+                // A broken link runs nothing, so it
+                // costs only itself, unless it leads through a writable root.
                 entry.is_ok_and(|entry| {
-                    trusted_path_target(&entry.path(), &worktree, &temporary).is_some()
+                    match expand_outside(&entry.path(), &worktree, &temporary) {
+                        Ok(_) => true,
+                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    }
                 })
             })
         })
@@ -1033,6 +1047,45 @@ mod tests {
             readonly.sandbox.json(&readonly, false)["filesystem"]["allowWrite"],
             serde_json::json!([req.session_dir.join("sandbox-tmp")])
         );
+    }
+    #[test]
+    fn a_broken_link_drops_its_path_directory_only_through_a_writable_root() {
+        const ROOT: &str = "PROVEFAB_TEST_BROKEN_LINK_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let path = trusted_path(&root.join("work"), &root.join("scratch"));
+            assert_eq!(path, root.join("kept"));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let link = |target: PathBuf, at: &str| {
+            let at = root.join(at);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, at).unwrap();
+        };
+        for sub in ["work", "scratch/sandbox-tmp"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        link(root.join("absent/tool"), "kept/tool");
+        link("absent".into(), "kept/relative");
+        link(root.join("work/absent"), "into-work/tool");
+        link(root.join("scratch/sandbox-tmp/absent"), "into-tmp/tool");
+        link(root.join("work/hop"), "chained/tool");
+        link(root.join("absent"), "work/hop");
+        link(root.join("loop/tool"), "loop/tool");
+        let path = ["kept", "into-work", "into-tmp", "chained", "loop"].map(|d| root.join(d));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::tests::a_broken_link_drops_its_path_directory_only_through_a_writable_root",
+                "--nocapture",
+            ])
+            .env(ROOT, &root)
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
     #[test]
     fn git_and_gh_credentials_in_config_directories_are_denied() {
