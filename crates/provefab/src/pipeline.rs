@@ -1162,6 +1162,10 @@ Please reply with what should happen, what happens instead, and how to reproduce
     // ---- Classified: worktree and branch ----
 
     /// The checkout this repo's worktrees come from (D48).
+    fn checkouts(&self) -> Vec<PathBuf> {
+        self.config.repos.iter().map(|r| self.checkout(r)).collect()
+    }
+
     pub(crate) fn checkout(&self, repo: &RepoConfig) -> PathBuf {
         repo.path_in(&self.paths.home)
     }
@@ -2237,7 +2241,7 @@ Please reply with what should happen, what happens instead, and how to reproduce
         session: PathBuf,
     ) -> Result<StageRequest, PipelineError> {
         Ok(StageRequest {
-            sandbox: crate::sandbox::derive(repo, &self.paths, wt, &session)?,
+            sandbox: crate::sandbox::derive(repo, &self.checkouts(), &self.paths, wt, &session)?,
             cwd: wt.to_path_buf(),
             prompt,
             model: String::new(),
@@ -2504,7 +2508,8 @@ Please reply with what should happen, what happens instead, and how to reproduce
                     "task repository not configured",
                 )
             })?;
-        let mut policy = crate::sandbox::derive(repo, &self.paths, wt, &scratch)?;
+        let mut policy =
+            crate::sandbox::derive(repo, &self.checkouts(), &self.paths, wt, &scratch)?;
         policy.allow_local_network = repo.sandbox.allow_local_network;
         let report = run_gates(
             wt,
@@ -2830,10 +2835,6 @@ Please reply with what should happen, what happens instead, and how to reproduce
         };
         let plan = self.plan_output(task.id).await?;
         let commands = Self::gate_commands(repo, plan.as_ref());
-        let report = self.gates_rerun(task, &wt, &commands, "gates").await?;
-        if let Some(state) = self.gate_failed(task, repo, &report).await? {
-            return Ok(state);
-        }
         let message = format!(
             "{}\n\nProvefab task {}, issue {}.",
             task.title,
@@ -2841,10 +2842,34 @@ Please reply with what should happen, what happens instead, and how to reproduce
             task.reference()
         );
         let base = self.pass_base(task, repo).await?;
-        let changed = match self.git.commit_all(&wt, &message).await {
-            Ok(_) => self.git.changed_files(&wt, &base).await,
-            Err(e) => {
-                return self.failed(task, repo, "commit failed", &e).await;
+        // A gate may fix files (a formatter), so they run once more on the result:
+        // what is committed is what every gate passed on, unchanged.
+        let mut rerun = false;
+        let changed = loop {
+            let tree = match self.git.tree(&wt).await {
+                Ok(tree) => tree,
+                Err(e) => return self.failed(task, repo, "commit failed", &e).await,
+            };
+            let report = self.gates_rerun(task, &wt, &commands, "gates").await?;
+            if let Some(state) = self.gate_failed(task, repo, &report).await? {
+                return Ok(state);
+            }
+            match self.git.commit_all(&wt, &message, &tree).await {
+                Ok(_) => break self.git.changed_files(&wt, &base).await,
+                Err(ForgeError::Moved(_)) if !rerun => rerun = true,
+                Err(e @ (ForgeError::Moved(_) | ForgeError::Protected(_))) => {
+                    let public = match e {
+                        ForgeError::Moved(_) => "the gates keep changing the files they check",
+                        _ => "the change touches protected files",
+                    };
+                    let reason = e.to_string();
+                    return self
+                        .failed_attempt(task, repo, "commit", (public, &reason), &reason, None)
+                        .await;
+                }
+                Err(e) => {
+                    return self.failed(task, repo, "commit failed", &e).await;
+                }
             }
         };
         // "Changed nothing" is about the branch, not this commit: after a crash

@@ -54,9 +54,47 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
         Err(error) => Err(error),
     }
 }
+/// What belongs to other tasks and repositories: their checkouts, worktrees
+/// and transcripts. `keep` is what this stage uses, `checkouts` every configured one.
+// shortcut: lists what exists when the stage starts (a later task is missed, and
+// the list grows with each task), switch to SRT `allowRead` once tested natively.
+fn others(home: &Path, checkouts: &[PathBuf], keep: &[&Path]) -> io::Result<Vec<PathBuf>> {
+    let children = |dir: PathBuf| -> io::Result<Vec<PathBuf>> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries.map(|e| e.map(|e| e.path())).collect(),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let mut found = checkouts.to_vec();
+    for dir in ["worktrees", "sessions", "post-merge"] {
+        found.extend(children(home.join(dir))?);
+    }
+    for owner in children(home.join("repos"))? {
+        found.extend(children(owner)?);
+    }
+    let keep: Vec<PathBuf> = keep.iter().map(|p| resolve(p)).collect::<io::Result<_>>()?;
+    let mut denied = Vec::new();
+    for path in found {
+        let target = resolve(&std::path::absolute(&path)?)?;
+        if !keep.iter().any(|k| k.starts_with(&target)) {
+            denied.push(target);
+        }
+    }
+    Ok(denied)
+}
 /// Derive against the actual validation repository, including NoTools' separate empty cwd.
+/// `checkouts`: every configured repository's checkout, so the others can be denied.
 pub fn derive(
     repo: &RepoConfig,
+    checkouts: &[PathBuf],
     paths: &Paths,
     validation_root: &Path,
     scratch: &Path,
@@ -112,7 +150,12 @@ pub fn derive(
     if let Some(home) = std::env::var_os("HOME") {
         homes.push(PathBuf::from(home).join(".provefab"));
     }
+    let own = repo.path_in(&paths.home);
+    let scratch = std::path::absolute(scratch)?;
     for home in homes {
+        policy
+            .deny_read
+            .extend(others(&home, checkouts, &[&root, &scratch, &own])?);
         for name in [
             "credentials.toml",
             "license.key",
@@ -178,6 +221,7 @@ mod tests {
         repo.sandbox.protected_paths = vec!["checks/check.sh".into()];
         let policy = derive(
             &repo,
+            &[],
             &Paths::new(&home),
             &root,
             &dir.path().join("session"),
@@ -211,6 +255,7 @@ mod tests {
             assert!(
                 derive(
                     &repo,
+                    &[],
                     &Paths::new(&home),
                     &root,
                     &dir.path().join("session")
@@ -238,6 +283,7 @@ mod tests {
         assert!(
             derive(
                 &repo,
+                &[],
                 &Paths::new(&dir.path().join("home")),
                 &root,
                 &dir.path().join("session")
@@ -251,6 +297,7 @@ mod tests {
         assert!(
             derive(
                 &repo,
+                &[],
                 &Paths::new(&dir.path().join("home")),
                 &root,
                 &dir.path().join("session")
@@ -266,11 +313,54 @@ mod tests {
         assert!(
             derive(
                 &repo,
+                &[],
                 &Paths::new(&dir.path().join("home")),
                 &root,
                 &scratch
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn other_repositories_and_tasks_are_denied_and_the_current_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        for d in [
+            "worktrees/1",
+            "worktrees/2",
+            "sessions/1/plan-0",
+            "sessions/2/plan-0",
+            "post-merge/3-verify",
+            "repos/o/r",
+            "repos/o/other",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let local = dir.path().join("local");
+        std::fs::create_dir(&local).unwrap();
+        let mut repo = repository(&home);
+        repo.local_path = None;
+        let policy = derive(
+            &repo,
+            &[home.join("repos/o/r"), local.clone()],
+            &Paths::new(&home),
+            &home.join("worktrees/1"),
+            &home.join("sessions/1/plan-0"),
+        )
+        .unwrap();
+        let denied = |p: PathBuf| policy.deny_read.contains(&p.canonicalize().unwrap());
+        for d in [
+            "worktrees/2",
+            "sessions/2",
+            "post-merge/3-verify",
+            "repos/o/other",
+        ] {
+            assert!(denied(home.join(d)), "{d}");
+        }
+        assert!(denied(local));
+        for d in ["worktrees/1", "sessions/1", "repos/o/r"] {
+            assert!(!denied(home.join(d)), "{d}");
+        }
     }
 }

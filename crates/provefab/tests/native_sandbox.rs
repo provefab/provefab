@@ -339,6 +339,7 @@ impl Fixture {
         }
         let policy = sandbox::derive(
             &repo,
+            &[],
             &Paths::new(&root.join("fake-provefab-home")),
             &work,
             &session,

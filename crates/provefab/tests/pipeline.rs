@@ -188,6 +188,61 @@ async fn a_symlink_left_by_a_gate_is_never_written_through() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
 }
 
+/// Security audit: the plan's own command runs last and may rewrite what the
+/// configured gates checked.
+#[tokio::test]
+async fn a_repro_command_cannot_change_what_the_gates_checked() {
+    let f = fixture(&["grep -qx done feature.txt"]);
+    let script = |m: &ModelEntry, req: &StageRequest, e: &UnboundedSender<WorkerEvent>| {
+        if stage_of(&req.prompt) == "plan" {
+            return done(Some(plan_json(Some("echo bad > feature.txt"))));
+        }
+        happy(m, req, e)
+    };
+    let p = pipeline(
+        &f,
+        Box::new(script),
+        FakeOracle::default(),
+        FakeHub::new("x"),
+    )
+    .await;
+    let id = queue(&p).await;
+    assert_ne!(p.drive(id).await.unwrap(), PrOpen);
+    assert!(p.hub.prs.lock().unwrap().is_empty());
+}
+
+/// A gate that fixes files is fine: the gates run again on the result.
+#[tokio::test]
+async fn a_formatting_gate_is_committed_after_a_second_run() {
+    let f = fixture(&["echo formatted > feature.txt"]);
+    let p = pipeline(
+        &f,
+        Box::new(happy),
+        FakeOracle::default(),
+        FakeHub::new("x"),
+    )
+    .await;
+    let id = queue(&p).await;
+    assert_eq!(p.drive(id).await.unwrap(), PrOpen);
+    let wt = p.paths.worktree(id);
+    assert_eq!(git(&wt, &["show", "HEAD:feature.txt"]), "formatted");
+}
+
+#[tokio::test]
+async fn a_workflow_written_by_a_gate_is_never_pushed() {
+    let f = fixture(&["mkdir -p .github/workflows && echo x > .github/workflows/x.yml"]);
+    let p = pipeline(
+        &f,
+        Box::new(happy),
+        FakeOracle::default(),
+        FakeHub::new("x"),
+    )
+    .await;
+    let id = queue(&p).await;
+    assert_ne!(p.drive(id).await.unwrap(), PrOpen);
+    assert!(!git(&f.origin, &["branch", "--list"]).contains("provefab/"));
+}
+
 #[tokio::test]
 async fn pr_body_shows_the_model_and_tier_each_stage_ran_on() {
     let f = fixture(&["test -f feature.txt"]);

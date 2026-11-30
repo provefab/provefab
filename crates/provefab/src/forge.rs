@@ -60,6 +60,10 @@ pub enum ForgeError {
         actual: String,
         wanted: String,
     },
+    #[error("the change touches protected files: {}", .0.join(", "))]
+    Protected(Vec<String>),
+    #[error("the gates changed files after they were checked: {}", .0.join(", "))]
+    Moved(Vec<String>),
     /// A Jira or Linear call that failed (issue trackers spec §8). `message`
     /// never holds a credential: the adapters redact before building it.
     #[error("{service}: {}: {message}", status_text(.status))]
@@ -87,7 +91,9 @@ impl ForgeError {
     /// issue or repository that does not exist or is not accessible.
     pub fn is_permanent(&self) -> bool {
         match self {
-            ForgeError::WrongWorktree { .. } => true,
+            ForgeError::WrongWorktree { .. } | ForgeError::Protected(_) | ForgeError::Moved(_) => {
+                true
+            }
             ForgeError::Failed { stderr, .. } => {
                 let stderr = stderr.to_lowercase();
                 stderr.contains("could not resolve to an issue")
@@ -490,22 +496,60 @@ impl Git {
         Ok(())
     }
 
-    /// Stages everything and commits. `None` when there is nothing to commit.
-    pub async fn commit_all(
-        &self,
-        worktree: &Path,
-        message: &str,
-    ) -> Result<Option<String>, ForgeError> {
+    /// Stages everything and returns the staged paths.
+    async fn stage(&self, worktree: &Path) -> Result<String, ForgeError> {
         self.add_all(worktree).await?;
         // `.provefab/` is in info/exclude; if a repo's own .gitignore re-includes it,
         // unstage it anyway. (A pathspec cannot do this: git refuses to name an
         // ignored path, even to exclude it.)
-        let args = ["diff", "--cached", "--name-only", "-z"];
+        // `--no-renames`: a protected file moved away must be listed too.
+        let args = ["diff", "--cached", "--name-only", "--no-renames", "-z"];
         let mut staged = self.git(worktree, &args).await?;
         if staged.split('\0').any(|p| p.starts_with(".provefab/")) {
             self.git(worktree, &["reset", "-q", "--", ".provefab"])
                 .await?;
             staged = self.git(worktree, &args).await?;
+        }
+        Ok(staged)
+    }
+
+    /// The tree `commit_all` would commit now. The index is put back, so a gate
+    /// that reads `git diff` or `git status` sees the same as before.
+    pub async fn tree(&self, worktree: &Path) -> Result<String, ForgeError> {
+        self.stage(worktree).await?;
+        let tree = self.git(worktree, &["write-tree"]).await?;
+        self.git(worktree, &["reset", "-q"]).await?;
+        Ok(tree)
+    }
+
+    /// Commits everything, only if it is still `tree` (what the gates checked)
+    /// and touches no protected file. `None` when there is nothing to commit.
+    pub async fn commit_all(
+        &self,
+        worktree: &Path,
+        message: &str,
+        tree: &str,
+    ) -> Result<Option<String>, ForgeError> {
+        let staged = self.stage(worktree).await?;
+        let now = self.git(worktree, &["write-tree"]).await?;
+        let protected: Vec<String> = nul_fields(&staged)
+            .filter(|p| crate::guard::paths::protected(Path::new(p)).is_some())
+            .map(shown_path)
+            .collect();
+        let refused = if !protected.is_empty() {
+            Some(ForgeError::Protected(protected))
+        } else if now != tree {
+            let args = ["diff-tree", "-r", "--name-only", "-z", tree, &now];
+            let moved = self.git(worktree, &args).await?;
+            Some(ForgeError::Moved(
+                nul_fields(&moved).map(shown_path).collect(),
+            ))
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            self.git(worktree, &["reset", "-q"]).await?;
+            return Err(e);
         }
         if staged.trim().is_empty() {
             return Ok(None);
@@ -1865,6 +1909,11 @@ mod tests {
         assert_eq!(with_prefix(&once), once);
     }
 
+    async fn commit(g: &Git, wt: &Path, message: &str) -> Result<Option<String>, ForgeError> {
+        let tree = g.tree(wt).await?;
+        g.commit_all(wt, message, &tree).await
+    }
+
     fn git() -> Git {
         Git {
             program: "git".into(),
@@ -2081,14 +2130,10 @@ mod tests {
         g.worktree_add(&repo, &wt, "provefab/1-x", "main")
             .await
             .unwrap(); // idempotent
-        assert_eq!(g.commit_all(&wt, "nothing").await.unwrap(), None);
+        assert_eq!(commit(&g, &wt, "nothing").await.unwrap(), None);
         std::fs::write(wt.join("b.txt"), "b").unwrap();
         std::fs::remove_file(wt.join("tests/t.rs")).unwrap();
-        let sha = g
-            .commit_all(&wt, "provefab: fix #1")
-            .await
-            .unwrap()
-            .unwrap();
+        let sha = commit(&g, &wt, "provefab: fix #1").await.unwrap().unwrap();
         assert_eq!(sha.len(), 40);
         g.push(&wt, "provefab/1-x").await.unwrap();
         let remote = run(
@@ -2140,7 +2185,7 @@ mod tests {
         }
         sh(&repo, "git config core.hooksPath .husky").await;
         std::fs::write(wt.join("b.txt"), "b").unwrap();
-        g.commit_all(&wt, "provefab: x").await.unwrap().unwrap();
+        commit(&g, &wt, "provefab: x").await.unwrap().unwrap();
         g.push(&wt, "provefab/2-x").await.unwrap();
         assert!(
             !marker.exists(),
@@ -2174,7 +2219,7 @@ mod tests {
                 ),
             )
             .await;
-            g.commit_all(&wt, "one").await.unwrap().unwrap();
+            commit(&g, &wt, "one").await.unwrap().unwrap();
             // Same size as the commit, so git must read (and filter) the content.
             sh(
                 &wt,
@@ -2182,7 +2227,7 @@ mod tests {
             )
             .await;
             let _ = std::fs::remove_file(&marker);
-            g.commit_all(&wt, "two").await.unwrap().unwrap();
+            commit(&g, &wt, "two").await.unwrap().unwrap();
             assert!(g.clean(&wt).await.unwrap());
             assert!(!marker.exists(), "{config}");
             // A moved pointer, then a removed one, are still committed.
@@ -2192,9 +2237,9 @@ mod tests {
                  commit -q --allow-empty -m bump",
             )
             .await;
-            g.commit_all(&wt, "three").await.unwrap().unwrap();
+            commit(&g, &wt, "three").await.unwrap().unwrap();
             std::fs::remove_dir_all(wt.join("sub")).unwrap();
-            g.commit_all(&wt, "four").await.unwrap().unwrap();
+            commit(&g, &wt, "four").await.unwrap().unwrap();
             assert_eq!(
                 g.changed_files(&wt, "main").await.unwrap(),
                 vec![Change::new('A', "f")]
@@ -2215,8 +2260,36 @@ mod tests {
             "printf '160000 %s 0\\tsub\\377\\0' $(git rev-parse HEAD) | git update-index -z --index-info",
         )
         .await;
-        let err = g.commit_all(&wt, "x").await.unwrap_err();
+        let err = commit(&g, &wt, "x").await.unwrap_err();
         assert!(err.to_string().contains("cannot be excluded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn protected_files_are_never_committed() {
+        let (dir, repo) = repo().await;
+        let wt = dir.path().join("wt-protected");
+        let g = git();
+        sh(&repo, "mkdir -p .github/workflows && echo on: push > .github/workflows/ci.yml && git add -A && git commit -qm ci").await;
+        g.worktree_add(&repo, &wt, "provefab/11-x", "main")
+            .await
+            .unwrap();
+        for change in [
+            "mkdir -p .github/Workflows && echo x > .github/Workflows/new.yml",
+            "mv .github/workflows/ci.yml moved.yml",
+            "echo k > server.pem",
+            "echo k > .env.local",
+        ] {
+            sh(&wt, change).await;
+            let err = commit(&g, &wt, "x").await.unwrap_err();
+            assert!(matches!(err, ForgeError::Protected(_)), "{change}: {err}");
+            sh(
+                &wt,
+                "git diff --cached --quiet && git checkout -q . && git clean -qfd",
+            )
+            .await;
+        }
+        std::fs::write(wt.join("ok.txt"), "x").unwrap();
+        commit(&g, &wt, "x").await.unwrap().unwrap();
     }
 
     /// Seen 2026-09-26: two tasks creating worktrees from `origin/main` at once
@@ -2232,7 +2305,7 @@ mod tests {
             .await
             .unwrap();
         std::fs::write(wt.join("c.txt"), "c").unwrap();
-        g.commit_all(&wt, "x").await.unwrap().unwrap();
+        commit(&g, &wt, "x").await.unwrap().unwrap();
         g.push(&wt, "provefab/3-x").await.unwrap();
         let config = std::fs::read_to_string(repo.join(".git/config")).unwrap();
         assert!(!config.contains("[branch \"provefab/3-x\"]"), "{config}");
@@ -2310,7 +2383,7 @@ mod tests {
     #[tokio::test]
     async fn git_failures_carry_stderr() {
         let dir = tempfile::tempdir().unwrap();
-        let err = git().commit_all(dir.path(), "x").await.unwrap_err();
+        let err = commit(&git(), dir.path(), "x").await.unwrap_err();
         assert!(
             matches!(&err, ForgeError::Failed { stderr, .. } if stderr.contains("not a git repository")),
             "{err}"
@@ -2825,7 +2898,7 @@ mod tests {
         std::fs::create_dir(wt.join(".provefab")).unwrap();
         std::fs::write(wt.join(".provefab/plan.md"), "plan").unwrap();
         std::fs::write(wt.join("n.txt"), "n").unwrap();
-        g.commit_all(&wt, "provefab: 6").await.unwrap().unwrap();
+        commit(&g, &wt, "provefab: 6").await.unwrap().unwrap();
         assert_eq!(
             g.changed_files(&wt, "main").await.unwrap(),
             vec![Change::new('A', "n.txt")]

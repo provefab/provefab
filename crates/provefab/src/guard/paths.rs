@@ -35,10 +35,19 @@ pub(super) fn check_write(path: &Path, cwd: &Path, root: &Path) -> Decision {
     let Ok(rel) = resolved.strip_prefix(&root) else {
         return deny(path, "writes outside the worktree are not allowed");
     };
+    match protected(rel) {
+        Some(why) => deny(path, &why),
+        None => Decision::Allow,
+    }
+}
+
+/// Why nothing may change `rel` (relative to the worktree root), if so. Also
+/// checked before each commit: gates and child processes never pass the guard.
+pub(crate) fn protected(rel: &Path) -> Option<String> {
     // macOS filesystems are case-insensitive: `.Claude/` is `.claude/`.
     let rel = PathBuf::from(rel.to_string_lossy().to_lowercase());
     if let Some(dir) = PROTECTED_DIRS.iter().find(|d| rel.starts_with(d)) {
-        return deny(path, &format!("`{dir}/` is protected"));
+        return Some(format!("`{dir}/` is protected"));
     }
     let name = rel
         .file_name()
@@ -48,10 +57,8 @@ pub(super) fn check_write(path: &Path, cwd: &Path, root: &Path) -> Decision {
         .extension()
         .map(|e| e.to_string_lossy().to_string())
         .unwrap_or_default();
-    if name.starts_with(".env") || ext == "pem" || ext == "key" {
-        return deny(path, "secret files are protected");
-    }
-    Decision::Allow
+    (name.starts_with(".env") || ext == "pem" || ext == "key")
+        .then(|| "secret files are protected".to_string())
 }
 
 /// A read in a review of a person's pull request (`PROVEFAB_UNTRUSTED_REVIEW`):
