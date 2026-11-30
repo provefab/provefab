@@ -460,15 +460,12 @@ impl Git {
         // `.provefab/` is in info/exclude; if a repo's own .gitignore re-includes it,
         // unstage it anyway. (A pathspec cannot do this: git refuses to name an
         // ignored path, even to exclude it.)
-        let mut staged = self
-            .git(worktree, &["diff", "--cached", "--name-only"])
-            .await?;
-        if staged.lines().any(|p| p.starts_with(".provefab/")) {
+        let args = ["diff", "--cached", "--name-only", "-z"];
+        let mut staged = self.git(worktree, &args).await?;
+        if staged.split('\0').any(|p| p.starts_with(".provefab/")) {
             self.git(worktree, &["reset", "-q", "--", ".provefab"])
                 .await?;
-            staged = self
-                .git(worktree, &["diff", "--cached", "--name-only"])
-                .await?;
+            staged = self.git(worktree, &args).await?;
         }
         if staged.trim().is_empty() {
             return Ok(None);
@@ -545,10 +542,10 @@ impl Git {
         let out = self
             .git(
                 repo,
-                &["diff", "--no-renames", "--name-only", from, to, "--"],
+                &["diff", "--no-renames", "--name-only", "-z", from, to, "--"],
             )
             .await?;
-        Ok(out.lines().map(str::to_string).collect())
+        Ok(nul_fields(&out).map(str::to_string).collect())
     }
 
     /// Hex SHA-256 of `path`'s bytes as committed at `rev`, `None` when that
@@ -561,9 +558,9 @@ impl Git {
     ) -> Result<Option<String>, ForgeError> {
         use sha2::{Digest, Sha256};
         let listed = self
-            .git(repo, &["ls-tree", "--name-only", rev, "--", path])
+            .git(repo, &["ls-tree", "-z", "--name-only", rev, "--", path])
             .await?;
-        if listed.trim() != path {
+        if nul_fields(&listed).next() != Some(path) {
             return Ok(None);
         }
         let spec = format!("{rev}:{path}");
@@ -675,9 +672,9 @@ impl Git {
         path: &str,
     ) -> Result<Option<String>, ForgeError> {
         let listed = self
-            .git(repo, &["ls-tree", "--name-only", rev, "--", path])
+            .git(repo, &["ls-tree", "-z", "--name-only", rev, "--", path])
             .await?;
-        if listed.trim() != path {
+        if nul_fields(&listed).next() != Some(path) {
             return Ok(None);
         }
         self.git(repo, &["show", &format!("{rev}:{path}")])
@@ -756,10 +753,10 @@ impl Git {
         let out = self
             .git(
                 worktree,
-                &["diff", "--name-status", &format!("{base}...HEAD")],
+                &["diff", "--name-status", "-z", &format!("{base}...HEAD")],
             )
             .await?;
-        Ok(out.lines().filter_map(Change::parse).collect())
+        Ok(Change::parse_all(&out))
     }
 
     pub async fn diff(&self, worktree: &Path, base: &str) -> Result<String, ForgeError> {
@@ -774,28 +771,43 @@ impl Git {
         base: &str,
     ) -> Result<Vec<(Option<u32>, Option<u32>, String)>, ForgeError> {
         let out = self
-            .git(worktree, &["diff", "--numstat", &format!("{base}...HEAD")])
+            .git(
+                worktree,
+                &["diff", "--numstat", "-z", &format!("{base}...HEAD")],
+            )
             .await?;
         Ok(parse_numstat(&out))
     }
 }
 
-/// Parses `git diff --numstat` output: one `added\tremoved\tpath` line per
-/// file, or `-\t-\tpath` for a binary file.
-fn parse_numstat(out: &str) -> Vec<(Option<u32>, Option<u32>, String)> {
-    out.lines()
-        .filter(|l| !l.is_empty())
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let added = parts.next()?.parse().ok();
-            let removed = parts.next()?.parse().ok();
-            let path = parts.next()?.to_string();
-            Some((added, removed, path))
-        })
-        .collect()
+/// The entries of git's `-z` output. Without `-z` git quotes and escapes unusual
+/// names, so a path would no longer match the globs it is compared with.
+fn nul_fields(out: &str) -> impl Iterator<Item = &str> {
+    out.split('\0').filter(|f| !f.is_empty())
 }
 
-/// One line of `git diff --name-status`.
+/// Parses `git diff --numstat -z`: `added\tremoved\tpath` per file (`-` for a
+/// binary file), or an empty path then the old and new paths for a rename.
+fn parse_numstat(out: &str) -> Vec<(Option<u32>, Option<u32>, String)> {
+    let mut fields = nul_fields(out);
+    let mut rows = Vec::new();
+    while let Some(entry) = fields.next() {
+        let mut parts = entry.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            fields.nth(1).unwrap_or_default()
+        } else {
+            path
+        };
+        rows.push((added.parse().ok(), removed.parse().ok(), path.to_string()));
+    }
+    rows
+}
+
+/// One entry of `git diff --name-status -z`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Change {
     /// `A`, `M`, `D`, `R` (renamed), `C` (copied), ...
@@ -814,19 +826,19 @@ impl Change {
         }
     }
 
-    fn parse(line: &str) -> Option<Self> {
-        let mut parts = line.split('\t');
-        let status = parts.next()?.chars().next()?;
-        let rest: Vec<&str> = parts.collect();
-        match rest.as_slice() {
-            [path] => Some(Change::new(status, path)),
-            [from, path] => Some(Change {
-                status,
-                path: path.to_string(),
-                from: Some(from.to_string()),
-            }),
-            _ => None,
+    fn parse_all(out: &str) -> Vec<Self> {
+        let mut fields = nul_fields(out);
+        let mut changes = Vec::new();
+        while let Some(status) = fields.next().and_then(|s| s.chars().next()) {
+            let Some(first) = fields.next() else { break };
+            let mut change = Change::new(status, first);
+            if matches!(status, 'R' | 'C') {
+                let Some(path) = fields.next() else { break };
+                change.from = Some(std::mem::replace(&mut change.path, path.to_string()));
+            }
+            changes.push(change);
         }
+        changes
     }
 }
 
@@ -2102,10 +2114,11 @@ mod tests {
     #[test]
     fn parse_numstat_reads_binary_rows_as_none() {
         assert_eq!(
-            parse_numstat("1\t2\ta.rs\n-\t-\tbin.dat"),
+            parse_numstat("1\t2\ta.rs\0-\t-\tbin.dat\x003\t0\t\0old.rs\0new.rs\0"),
             vec![
                 (Some(1), Some(2), "a.rs".to_string()),
                 (None, None, "bin.dat".to_string()),
+                (Some(3), Some(0), "new.rs".to_string()),
             ]
         );
         assert_eq!(parse_numstat(""), vec![]);
@@ -2610,14 +2623,58 @@ mod tests {
     /// Final review I5: a test file renamed out of the test folders is flagged.
     #[test]
     fn review_i5_test_moved_out_of_tests_is_flagged() {
-        let moved = Change::parse("R100\ttests/parser.rs\tsrc/parser_old.rs").unwrap();
+        let moved = Change::parse_all("R100\0tests/parser.rs\0src/parser_old.rs\0").remove(0);
         assert_eq!(moved.from.as_deref(), Some("tests/parser.rs"));
         assert_eq!(
             weakened_tests(&[moved], ""),
             vec!["moved test file `tests/parser.rs` to `src/parser_old.rs`"]
         );
-        let kept = Change::parse("R090\ttests/a.rs\ttests/b.rs").unwrap();
+        let kept = Change::parse_all("R090\0tests/a.rs\0tests/b.rs\0").remove(0);
         assert!(weakened_tests(&[kept], "").is_empty());
+    }
+
+    /// Security audit: git quotes unusual names unless asked for `-z`, and a
+    /// quoted path escapes every risk glob.
+    #[tokio::test]
+    async fn unusual_file_names_still_match_the_risk_globs() {
+        let (_dir, repo) = repo().await;
+        sh(
+            &repo,
+            "printf 'x\\n%.0s' 1 2 3 4 5 6 > plain.txt && git add -A && git commit -q -m base \
+             && git checkout -q -b x && mkdir -p .github/workflows 'é' \
+             && echo a > '.github/workflows/é.yml' && echo b > '.github/workflows/a\"b.yml' \
+             && echo c > 'é/Cargo.toml' && git mv plain.txt 'café.sql' \
+             && git add -A && git commit -q -m x",
+        )
+        .await;
+        let g = git();
+        let mut changed = g.changed_files(&repo, "main").await.unwrap();
+        changed.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            changed,
+            vec![
+                Change::new('A', ".github/workflows/a\"b.yml"),
+                Change::new('A', ".github/workflows/é.yml"),
+                Change {
+                    status: 'R',
+                    path: "café.sql".into(),
+                    from: Some("plain.txt".into()),
+                },
+                Change::new('A', "é/Cargo.toml"),
+            ]
+        );
+        for (path, glob) in [
+            (&changed[0].path, ".github/**"),
+            (&changed[1].path, ".github/**"),
+            (&changed[2].path, "**/*.sql"),
+            (&changed[3].path, "**/Cargo.toml"),
+        ] {
+            assert!(crate::risk::glob_match(glob, path), "{glob} {path}");
+        }
+        assert_eq!(
+            g.show_file(&repo, "x", "é/Cargo.toml").await.unwrap(),
+            Some("c".into())
+        );
     }
 
     /// Final review I6: `.provefab/` (stage outputs) is never committed.
