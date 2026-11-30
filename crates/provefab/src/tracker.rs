@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{Config, RepoConfig};
-use crate::forge::{Comment, ForgeError, Gh, Issue, PrStatus, PullRequest, RepoRoot};
+use crate::forge::{Approval, Comment, ForgeError, Gh, Issue, PrStatus, PullRequest, RepoRoot};
 use crate::jira::Jira;
 use crate::linear::Linear;
 use crate::ports::{Forge, Tracker};
@@ -632,6 +632,14 @@ impl Tracker for Routed {
     }
     async fn issue(&self, slug: &str, number: u64) -> Result<Issue, ForgeError> {
         route!(self, slug, issue(number))
+    }
+    async fn approved_issue(
+        &self,
+        slug: &str,
+        label: &str,
+        listed: &Issue,
+    ) -> Result<Approval, ForgeError> {
+        route!(self, slug, approved_issue(label, listed))
     }
     async fn comments(&self, slug: &str, number: u64) -> Result<Vec<Comment>, ForgeError> {
         route!(self, slug, comments(number))

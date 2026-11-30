@@ -7,7 +7,7 @@ use std::path::Path;
 use agent_workers::WorkerEvent;
 use jev::JevClient;
 
-use crate::forge::{Comment, ForgeError, Gh, Issue, PrStatus, PullRequest, RepoRoot};
+use crate::forge::{Approval, Comment, ForgeError, Gh, Issue, PrStatus, PullRequest, RepoRoot};
 use crate::jevq::{self, IssueContext, Triage};
 use crate::task::Verdict;
 
@@ -130,6 +130,17 @@ pub trait Tracker {
         slug: &str,
         number: u64,
     ) -> impl Future<Output = Result<Issue, ForgeError>> + Send;
+    /// Whether the text of an issue `open_issues` listed is the one `label`
+    /// approved. Jira and Linear: the listed text, as no edit time is read there.
+    fn approved_issue(
+        &self,
+        _slug: &str,
+        _label: &str,
+        listed: &Issue,
+    ) -> impl Future<Output = Result<Approval, ForgeError>> + Send {
+        let issue = listed.clone();
+        async move { Ok(Approval::Given(issue)) }
+    }
     fn comments(
         &self,
         slug: &str,
@@ -238,6 +249,14 @@ impl Tracker for Gh {
     }
     async fn issue(&self, slug: &str, number: u64) -> Result<Issue, ForgeError> {
         Gh::issue(self, slug, number).await
+    }
+    async fn approved_issue(
+        &self,
+        slug: &str,
+        label: &str,
+        listed: &Issue,
+    ) -> Result<Approval, ForgeError> {
+        Gh::approved_issue(self, slug, label, listed).await
     }
     async fn comments(&self, slug: &str, number: u64) -> Result<Vec<Comment>, ForgeError> {
         Gh::comments(self, slug, number).await

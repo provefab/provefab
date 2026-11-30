@@ -2,9 +2,10 @@
 //! `NeedsInfo` issues are selected for the reply check.
 
 use crate::config::RepoConfig;
-use crate::forge::{Comment, ForgeError, is_bot_comment};
+use crate::forge::{Approval, Comment, ForgeError, Issue, is_bot_comment};
 use crate::ports::Tracker;
 use crate::store::{NewIssue, Store, StoreError};
+use serde_json::{Value, json};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IntakeError {
@@ -21,7 +22,35 @@ pub async fn poll(
     store: &Store,
 ) -> Result<Vec<i64>, IntakeError> {
     let mut added = Vec::new();
-    for issue in source.open_issues(&repo.slug, &repo.label).await? {
+    for listed in source.open_issues(&repo.slug, &repo.label).await? {
+        if let Some(task) = store.task_of_issue(&repo.slug, listed.number).await? {
+            if let Some(clash) = crate::tracker::key_clash(&task, listed.key.as_deref()) {
+                // Not queued: `(repo, number)` already names that task (final review I2).
+                eprintln!("provefab: skipped {clash}; see docs/guide/trackers.md");
+            }
+            continue;
+        }
+        let issue = match source
+            .approved_issue(&repo.slug, &repo.label, &listed)
+            .await
+        {
+            Ok(Approval::Given(issue)) => issue,
+            Ok(Approval::Changed { labeled_at }) => {
+                ask_to_relabel(source, repo, listed.number, &labeled_at).await;
+                continue;
+            }
+            // Not queued: the next poll asks again.
+            Err(e) => {
+                eprintln!(
+                    "provefab: {} #{}: could not check its text against its label: {}",
+                    repo.slug,
+                    listed.number,
+                    crate::rules::redact_credentials(&e.to_string())
+                );
+                continue;
+            }
+        };
+        let text = approved_text(&issue);
         let new = NewIssue {
             repo: repo.slug.clone(),
             number: issue.number,
@@ -30,16 +59,41 @@ pub async fn poll(
             title: issue.title,
             author: issue.author,
         };
-        if let Some(id) = store.add_issue(&new).await? {
+        if let Some(id) = store.add_approved_issue(&new, &text).await? {
             added.push(id);
-        } else if let Some(task) = store.task_of_issue(&new.repo, new.number).await?
-            && let Some(clash) = crate::tracker::key_clash(&task, new.issue_key.as_deref())
-        {
-            // Not queued: `(repo, number)` already names that task (final review I2).
-            eprintln!("provefab: skipped {clash}; see docs/guide/trackers.md");
         }
     }
     Ok(added)
+}
+
+/// What every pass of a task works from, whatever the issue becomes later.
+pub fn approved_text(issue: &Issue) -> Value {
+    json!({"title": issue.title, "body": issue.body})
+}
+
+const RELABEL: &str = "Provefab did not start: it could not confirm that this issue's title and \
+description are the ones the label approved. Read them again, then remove the label and put it back.";
+
+/// Says once per labelling why the issue is not queued.
+async fn ask_to_relabel(source: &impl Tracker, repo: &RepoConfig, number: u64, labeled_at: &str) {
+    eprintln!(
+        "provefab: {} #{number} not queued: its text changed after its label",
+        repo.slug
+    );
+    // Unreadable comments: post nothing, or every poll would repeat the notice.
+    let Ok(comments) = source.comments(&repo.slug, number).await else {
+        return;
+    };
+    let told = comments.iter().any(|c| {
+        is_bot_comment(&c.body) && c.body.contains(RELABEL) && c.created_at.as_str() >= labeled_at
+    });
+    if !told && let Err(e) = source.comment(&repo.slug, number, RELABEL).await {
+        eprintln!(
+            "provefab: {} #{number}: could not comment: {}",
+            repo.slug,
+            crate::rules::redact_credentials(&e.to_string())
+        );
+    }
 }
 
 /// Replies the reply check may read (spec §3.3): newer than `since`, written by
@@ -60,13 +114,17 @@ pub fn new_replies(comments: &[Comment], issue_author: &str, since: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::{BOT_PREFIX, Issue};
+    use crate::forge::BOT_PREFIX;
     use std::path::PathBuf;
     use std::time::Duration;
 
     #[derive(Default)]
     struct FakeSource {
         issues: Vec<Issue>,
+        /// What `approved_issue` answers; `None`: the listed issue.
+        approval: std::sync::Mutex<Option<Result<Approval, ()>>>,
+        checks: std::sync::atomic::AtomicU32,
+        thread: std::sync::Mutex<Vec<Comment>>,
         asked: std::sync::Mutex<Vec<(String, String)>>,
     }
 
@@ -78,10 +136,28 @@ mod tests {
         async fn issue(&self, _: &str, n: u64) -> Result<Issue, ForgeError> {
             Ok(issue(n))
         }
-        async fn comments(&self, _: &str, _: u64) -> Result<Vec<Comment>, ForgeError> {
-            Ok(Vec::new())
+        async fn approved_issue(
+            &self,
+            _: &str,
+            _: &str,
+            listed: &Issue,
+        ) -> Result<Approval, ForgeError> {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.approval.lock().unwrap().clone() {
+                None => Ok(Approval::Given(listed.clone())),
+                Some(Ok(a)) => Ok(a),
+                Some(Err(())) => Err(ForgeError::Parse("gh".into(), "down".into())),
+            }
         }
-        async fn comment(&self, _: &str, _: u64, _: &str) -> Result<(), ForgeError> {
+        async fn comments(&self, _: &str, _: u64) -> Result<Vec<Comment>, ForgeError> {
+            Ok(self.thread.lock().unwrap().clone())
+        }
+        async fn comment(&self, _: &str, _: u64, body: &str) -> Result<(), ForgeError> {
+            let body = crate::forge::with_prefix(body);
+            let at = "2026-11-30T10:05:00Z";
+            let mut thread = self.thread.lock().unwrap();
+            thread.push(comment("me", "NONE", &body, at));
             Ok(())
         }
         async fn edit_labels(
@@ -152,6 +228,63 @@ mod tests {
             (t.repo.as_str(), t.issue_number, t.author.as_str()),
             ("o/r", 1, "alice")
         );
+    }
+
+    #[tokio::test]
+    async fn poll_keeps_the_approved_text_and_checks_each_issue_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("f.db")).await.unwrap();
+        let mut approved = issue(1);
+        approved.body = "as approved".into();
+        let source = FakeSource {
+            issues: vec![issue(1)],
+            approval: std::sync::Mutex::new(Some(Ok(Approval::Given(approved)))),
+            ..Default::default()
+        };
+        let id = poll(&source, &repo(), &store).await.unwrap()[0];
+        poll(&source, &repo(), &store).await.unwrap();
+        assert_eq!(source.checks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let text = store
+            .last_output(id, crate::store::APPROVED_ISSUE)
+            .await
+            .unwrap();
+        assert_eq!(
+            text,
+            Some(json!({"title": "Issue 1", "body": "as approved"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn text_changed_after_the_label_is_not_queued_and_is_said_once_per_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("f.db")).await.unwrap();
+        let source = FakeSource {
+            issues: vec![issue(1)],
+            ..Default::default()
+        };
+        let answer = |a| *source.approval.lock().unwrap() = Some(a);
+        let changed = |at: &str| {
+            Ok(Approval::Changed {
+                labeled_at: at.into(),
+            })
+        };
+        let said = || source.thread.lock().unwrap().len();
+        // The check cannot be made: nothing is queued or said.
+        answer(Err(()));
+        assert!(poll(&source, &repo(), &store).await.unwrap().is_empty());
+        assert_eq!(said(), 0);
+        for (at, want) in [
+            ("2026-11-30T10:00:00Z", 1),
+            ("2026-11-30T10:00:00Z", 1),
+            // Labelled again after the notice, then changed again.
+            ("2026-11-30T10:06:00Z", 2),
+        ] {
+            answer(changed(at));
+            assert!(poll(&source, &repo(), &store).await.unwrap().is_empty());
+            assert_eq!(said(), want, "{at}");
+        }
+        answer(Ok(Approval::Given(issue(1))));
+        assert_eq!(poll(&source, &repo(), &store).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
