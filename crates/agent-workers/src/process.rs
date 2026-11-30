@@ -316,23 +316,30 @@ fn descendants(root: i32) -> Vec<(i32, i32)> {
 fn signal_tree(pid: i32, tree: &[(i32, i32)], signal: libc::c_int) {
     // SAFETY: getpgrp(2) has no preconditions.
     let own_group = unsafe { libc::getpgrp() };
-    let send = |target: i32| {
+    for target in signal_targets(pid, tree, own_group) {
         // SAFETY: kill(2) only sends a signal; a target that is already gone returns ESRCH.
         unsafe {
             libc::kill(target, signal);
         }
-    };
+    }
+}
+
+/// A group is signalled only when its leader is in the tree: a descendant can
+/// join a foreign group of the session, which must not be killed with it.
+fn signal_targets(pid: i32, tree: &[(i32, i32)], own_group: i32) -> Vec<i32> {
+    let mut targets = Vec::new();
     if pid > 1 && pid != own_group {
-        send(-pid);
+        targets.push(-pid);
     }
     for &(p, group) in tree {
-        if group > 1 && group != own_group {
-            send(-group);
+        if group > 1 && group != own_group && tree.iter().any(|&(leader, _)| leader == group) {
+            targets.push(-group);
         }
         if p > 1 {
-            send(p);
+            targets.push(p);
         }
     }
+    targets
 }
 
 /// Every raw record a worker printed, kept as `<session_dir>/events.jsonl` for `provefab log`.
@@ -361,6 +368,13 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_foreign_group_joined_by_a_descendant_is_not_signalled() {
+        // 11 leads its own group, 12 joined group 99, 13 joined our own group 7.
+        let tree = [(11, 11), (12, 99), (13, 7)];
+        assert_eq!(signal_targets(10, &tree, 7), vec![-10, -11, 11, 12, 13]);
+    }
 
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("sh");
