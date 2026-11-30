@@ -152,7 +152,7 @@ pub(crate) async fn run_jsonl(
         .and_then(|p| i32::try_from(p).ok())
         .ok_or_else(|| WorkerError::Io("child has no pid".into()))?;
     // Kills the tree if this future is dropped (the stage was cancelled).
-    let mut guard = TreeGuard { pid, armed: true };
+    let mut guard = TreeGuard::new(pid);
     let stdout = child
         .stdout
         .take()
@@ -262,9 +262,17 @@ async fn terminate_tree(pid: i32, child_alive: bool, child: &mut Child) {
     let _ = tokio::time::timeout(EXIT_GRACE, child.wait()).await;
 }
 
-struct TreeGuard {
+/// Kills a child's process tree when dropped: its group, each descendant and
+/// each descendant's own group.
+pub struct TreeGuard {
     pid: i32,
     armed: bool,
+}
+
+impl TreeGuard {
+    pub fn new(pid: i32) -> Self {
+        Self { pid, armed: true }
+    }
 }
 
 impl Drop for TreeGuard {
