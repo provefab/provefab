@@ -282,7 +282,7 @@ impl Git {
         self.exclude_provefab_dir(path).await
     }
 
-    /// Adds `.provefab/` (stage outputs mirrored into the worktree) to the
+    /// Adds `.provefab/` (never part of a task's change) to the
     /// repository's `info/exclude`, so neither `git status` nor a commit sees it.
     async fn exclude_provefab_dir(&self, worktree: &Path) -> Result<(), ForgeError> {
         let common = self
@@ -444,10 +444,40 @@ impl Git {
         Ok(self
             .git(
                 worktree,
-                &["status", "--porcelain", "--untracked-files=all"],
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    // Same reason as `add_all`: `dirty` never enters a nested repository.
+                    "--ignore-submodules=dirty",
+                ],
             )
             .await?
             .is_empty())
+    }
+
+    /// `git add -A` that never runs git inside a nested repository: git would
+    /// obey that repository's config (`core.fsmonitor`, filters), which agent or
+    /// gate code can write. `update-index` only reads the commit it points to.
+    async fn add_all(&self, worktree: &Path) -> Result<(), ForgeError> {
+        let listed = self.git(worktree, &["ls-files", "-s", "-z"]).await?;
+        let nested: Vec<&str> = nul_fields(&listed)
+            .filter(|entry| entry.starts_with("160000 "))
+            .filter_map(|entry| Some(entry.split_once('\t')?.1))
+            .collect();
+        let excluded: Vec<String> = nested
+            .iter()
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect();
+        let mut args = vec!["add", "-A", "--", "."];
+        args.extend(excluded.iter().map(String::as_str));
+        self.git(worktree, &args).await?;
+        if !nested.is_empty() {
+            let mut args = vec!["update-index", "--remove", "--"];
+            args.extend(&nested);
+            self.git(worktree, &args).await?;
+        }
+        Ok(())
     }
 
     /// Stages everything and commits. `None` when there is nothing to commit.
@@ -456,7 +486,7 @@ impl Git {
         worktree: &Path,
         message: &str,
     ) -> Result<Option<String>, ForgeError> {
-        self.git(worktree, &["add", "-A"]).await?;
+        self.add_all(worktree).await?;
         // `.provefab/` is in info/exclude; if a repo's own .gitignore re-includes it,
         // unstage it anyway. (A pathspec cannot do this: git refuses to name an
         // ignored path, even to exclude it.)
@@ -842,6 +872,15 @@ impl Change {
     }
 }
 
+/// A path as a Markdown code span. A name may hold newlines and backticks, which
+/// would let the change's author write Markdown into Provefab's own text.
+pub(crate) fn shown_path(path: &str) -> String {
+    format!(
+        "`{}`",
+        path.replace(|c: char| c.is_control() || c == '`', "?")
+    )
+}
+
 fn is_test_path(path: &str) -> bool {
     let p = path.to_lowercase();
     let name = p.rsplit('/').next().unwrap_or(&p);
@@ -929,14 +968,18 @@ pub fn weakened_tests(changed: &[Change], diff: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for c in changed {
         if c.status == 'D' && is_test_path(&c.path) {
-            found.push(format!("deleted test file `{}`", c.path));
+            found.push(format!("deleted test file {}", shown_path(&c.path)));
         }
         if c.status == 'R'
             && let Some(from) = &c.from
             && is_test_path(from)
             && !is_test_path(&c.path)
         {
-            found.push(format!("moved test file `{from}` to `{}`", c.path));
+            found.push(format!(
+                "moved test file {} to {}",
+                shown_path(from),
+                shown_path(&c.path)
+            ));
         }
     }
     let mut file = String::new();
@@ -956,7 +999,11 @@ pub fn weakened_tests(changed: &[Change], diff: &str) -> Vec<String> {
         for marker in DISABLE_MARKERS {
             let applies = in_test || (is_rust && marker == "#[ignore");
             if applies && has_marker(added, marker) {
-                found.push(format!("`{file}` adds `{}`", marker.trim_end_matches('(')));
+                found.push(format!(
+                    "{} adds `{}`",
+                    shown_path(&file),
+                    marker.trim_end_matches('(')
+                ));
                 break;
             }
         }
@@ -2092,6 +2139,59 @@ mod tests {
         );
     }
 
+    /// Security audit: agent or gate code can leave a nested repository whose
+    /// config names a command; Provefab's git must never run it.
+    #[tokio::test]
+    async fn nested_repository_config_is_never_executed() {
+        for config in ["core.fsmonitor", "filter.p.clean"] {
+            let (dir, repo) = repo().await;
+            let wt = dir.path().join("wt-nested");
+            let g = git();
+            g.worktree_add(&repo, &wt, "provefab/9-x", "main")
+                .await
+                .unwrap();
+            let marker = dir.path().join("marker");
+            sh(
+                &wt,
+                &format!(
+                    "git init -q sub && cd sub && echo a > a && git add a \
+                     && git -c user.name=t -c user.email=t@t commit -q -m n && cd .. \
+                     && mkdir store && mv sub/.git store/git && echo 'gitdir: ../store/git' > sub/.git \
+                     && echo 'store/' >> \"$(git rev-parse --git-common-dir)/info/exclude\" \
+                     && git --git-dir=store/git config core.worktree ../../sub \
+                     && git --git-dir=store/git config {config} 'touch {m}; cat'",
+                    m = marker.display()
+                ),
+            )
+            .await;
+            g.commit_all(&wt, "one").await.unwrap().unwrap();
+            // Same size as the commit, so git must read (and filter) the content.
+            sh(
+                &wt,
+                "echo 'a filter=p' > sub/.gitattributes && echo b > sub/a && echo f > f",
+            )
+            .await;
+            let _ = std::fs::remove_file(&marker);
+            g.commit_all(&wt, "two").await.unwrap().unwrap();
+            assert!(g.clean(&wt).await.unwrap());
+            assert!(!marker.exists(), "{config}");
+            // A moved pointer, then a removed one, are still committed.
+            sh(
+                &wt,
+                "git -C sub -c core.fsmonitor=false -c user.name=t -c user.email=t@t \
+                 commit -q --allow-empty -m bump",
+            )
+            .await;
+            g.commit_all(&wt, "three").await.unwrap().unwrap();
+            std::fs::remove_dir_all(wt.join("sub")).unwrap();
+            g.commit_all(&wt, "four").await.unwrap().unwrap();
+            assert_eq!(
+                g.changed_files(&wt, "main").await.unwrap(),
+                vec![Change::new('A', "f")]
+            );
+        }
+    }
+
     /// Seen 2026-09-26: two tasks creating worktrees from `origin/main` at once
     /// both wrote upstream tracking into `.git/config`, and one failed on its
     /// lock. Provefab never needs tracking: nothing may write that file.
@@ -2674,6 +2774,15 @@ mod tests {
         assert_eq!(
             g.show_file(&repo, "x", "é/Cargo.toml").await.unwrap(),
             Some("c".into())
+        );
+    }
+
+    #[test]
+    fn a_file_name_cannot_write_markdown() {
+        let deleted = Change::new('D', "tests/a`\n\n@x [y](z)\n.rs");
+        assert_eq!(
+            weakened_tests(&[deleted], ""),
+            vec!["deleted test file `tests/a???@x [y](z)?.rs`"]
         );
     }
 

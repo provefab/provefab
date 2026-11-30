@@ -371,7 +371,7 @@ fn risk_section(
             .paths
             .iter()
             .take(SHOWN)
-            .map(|p| format!("`{p}`"))
+            .map(|p| crate::forge::shown_path(p))
             .collect();
         if d.paths.len() > SHOWN {
             paths.push(format!("and {} more", d.paths.len() - SHOWN));
